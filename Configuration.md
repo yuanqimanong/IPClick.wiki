@@ -1,0 +1,193 @@
+# 配置体系
+
+## 两个文件，分工明确
+
+| 文件 | 放什么 | 进版本库？ |
+|---|---|---|
+| `ipclick.toml` | **行为**配置：超时、重试、限流、引擎、集群拓扑 | ✅ 应该进 |
+| `.env` | **机密**：令牌、密码、集群密钥、代理凭据 | ❌ 绝不能进 |
+
+规则一句话：**`.env` 只放机密，`ipclick.toml` 只放行为。**
+
+`.env` 里认的键（`ipclick -e env` 会输出这份模板）：
+
+```
+IPCLICK_AUTH_TOKEN            gRPC 鉴权令牌
+IPCLICK_WEB_USER              Web 管理端用户名
+IPCLICK_WEB_PASSWORD          Web 管理端密码
+IPCLICK_PROXY_AUTH_KEY        代理账号
+IPCLICK_PROXY_AUTH_PASSWORD   代理密码
+IPCLICK_CLUSTER_SECRET        集群共享密钥（所有节点一致；每台的令牌由它派生）
+```
+
+**机密写进 `ipclick.toml` 仍然生效**——受信环境里图省事是合理的。只是启动时会点名提醒
+（`ipclick.toml` 通常要进版本库，机密会跟着进 git、备份、CI 日志）。确实想这么放就设
+`[SECURITY].allow_secrets_in_config = true` 关掉提醒。两边都写时**环境变量优先**。
+
+`ipclick config-info` 会逐项显示每个机密**来自哪里**：
+
+```
+  机密来源:
+    gRPC 鉴权令牌      环境变量 / .env
+    Web 管理端密码     配置文件 ⚠️ 建议改用环境变量
+    集群共享密钥       未配置
+```
+
+## 优先级（高 → 低）
+
+1. **命令行参数 / 构造函数参数** —— `ipclick run -p 9527`、`Downloader(port=9527)`
+2. **真实环境变量**
+3. **当前工作目录的 `.env`** —— 只填补尚未设置的变量，不覆盖已有的
+4. **配置文件** —— `-c` 指定的，或当前目录的 `ipclick.toml` / `.ipclick.toml`
+5. **`~/.ipclick/config.toml`**
+6. **包内默认配置**
+
+`.env` 排在真实环境变量**之后**是有意的：容器编排、CI、systemd 注入的变量必须能压过
+仓库里那个用于本地开发的 `.env`。
+
+配置文件的查找**不向上递归**——只看当前工作目录。这样"我在哪个目录起的服务"和
+"用了哪份配置"是一一对应的，不会莫名其妙捡到上层目录的配置。
+
+## 环境变量覆盖表
+
+除了机密，这几个部署参数也能用环境变量给（给容器编排注入用）：
+
+| 环境变量 | 覆盖 |
+|---|---|
+| `IPCLICK_HOST` / `IPCLICK_PORT` | `[SERVER].host` / `port` |
+| `IPCLICK_MAX_WORKERS` | `[SERVER].max_workers` |
+| `IPCLICK_MODE` | `[GENERAL].mode` |
+| `IPCLICK_LOG_LEVEL` | `[LOG].level` |
+| `IPCLICK_CLUSTER_SELF_ID` | `[CLUSTER].self_id` —— 多台机器共用一份配置时靠它区分身份 |
+
+这张表集中定义在 `config_loader/loader.py` 的 `ENV_OVERRIDES` 里。散着写 `os.getenv`
+的话，"到底哪些环境变量有用"只能靠翻代码，文档也必然和实现失步。
+
+## 配置节一览
+
+| 节 | 管什么 | 详见 |
+|---|---|---|
+| `[GENERAL]` | 运行模式（单机 / 集群 / auto）、调试开关 | 本页 |
+| `[SERVER]` | 监听地址、端口、worker 线程数 | 本页 |
+| `[CLIENT]` | 客户端到服务端这一跳的重试、请求压缩 | [性能](Performance#请求压缩) |
+| `[PROXY]` | 出站代理 | 本页 |
+| `[CLUSTER]` | 集群形态、节点列表、负载均衡、探活 | [集群](Cluster) |
+| `[SECURITY]` | 鉴权令牌、TLS/mTLS、SSRF 防护 | [安全](Security) |
+| `[DOWNLOADER]` | 超时、重试、连接池、按 host 限流 | [性能](Performance) |
+| `[BROWSER]` | 浏览器引擎与渲染行为 | [浏览器渲染](Browser-Rendering) |
+| `[TRACE]` | 链路记录与落盘 | [链路记录](Observability) |
+| `[WEB]` | Web 管理端 | [Web 管理端](Web-Console) |
+| `[MONITOR]` | 健康检查开关 | 本页 |
+| `[LOG]` | 日志级别、输出、轮转 | 本页 |
+
+每一项的完整注释就在 `ipclick.toml` 里（`ipclick -e toml` 可以随时看）——
+那份模板是配置项的**唯一权威来源**，每一项都写了默认值的理由和配错的症状。
+
+## `[GENERAL]`
+
+```toml
+[GENERAL]
+mode = "standalone"   # standalone / cluster / auto
+debug = false         # 强制 DEBUG 级别日志，覆盖 [LOG].level
+```
+
+`mode` 决定 `create_client()` 返回单机还是集群客户端：
+
+- `standalone` —— 单节点 `Downloader`
+- `cluster` —— `ClusterDownloader`。**没配任何节点时直接报错**，不会静默退回单机。
+  静默退回会让你以为集群生效了，实际所有流量都打在一个节点上、也没有故障转移。
+- `auto` —— 配了节点就走集群，没配就单机
+
+## `[SERVER]`
+
+```toml
+[SERVER]
+host = "[::]"        # 监听地址。"[::]" = 所有网卡（IPv4 + IPv6）
+port = 9527
+max_workers = 100    # gRPC 线程池大小
+```
+
+`max_workers` 有三重含义，调之前要知道：
+
+1. 同时能处理多少个请求 —— 服务端是**一请求一线程**做阻塞 IO
+2. `SendBatch` 的并发度上限（批量不会再开一个自己的池，否则总并发变成
+   `max_workers × 批量数`，把下游打爆）
+3. gRPC 的 `maximum_concurrent_rpcs` 设为它的两倍，超出的请求排队而不是无限堆积
+
+按 host 限流的等待也占着线程，所以 `per_host_max_concurrent` 设得很小时，
+`max_workers` 要留够余量。见[性能](Performance#按-host-限流)。
+
+> 端口撞了会**直接起不来**（IPClick 显式关掉了 `SO_REUSEPORT`）。
+> gRPC 默认开着它，后果是两个进程都在监听、请求被内核随机分给其中一个——
+> 症状是"改了配置只有一半生效"，极难定位。
+
+## `[PROXY]`
+
+```toml
+[PROXY]
+scheme = 'http'
+host = ''
+port = 0
+# 账号密码走 .env：IPCLICK_PROXY_AUTH_KEY / IPCLICK_PROXY_AUTH_PASSWORD
+
+# 三方隧道代理
+channel_name = ''
+session_ttl = ''
+country_code = ''
+tunnel_server = ''
+```
+
+默认留空表示**未配置代理**，此时 `proxy=True` 会打一条警告并直连。
+
+> 这里刻意不预置 `127.0.0.1:7890` 之类的本地代理地址——否则所有用户的 `proxy=True`
+> 都会指向他们自己机器上的某个端口（可能是别的服务）。
+
+请求级用法：
+
+```python
+d.get(url, proxy=True)                        # 用 [PROXY] 配置
+d.get(url, proxy="http://user:pw@host:8080")  # 直接给串
+d.get(url, proxy=False)                       # 强制直连
+```
+
+## `[MONITOR]` 与 `[LOG]`
+
+```toml
+[MONITOR]
+health_check = true   # 注册 grpc.health.v1（免鉴权，供 K8s 探针用）
+
+[LOG]
+level = "info"        # debug / info / warning / error
+format = ""           # 留空用内置格式
+output = "stdout"     # stdout 或文件路径
+
+[LOG.rotation]
+max_size = 100        # 单文件最大 MB（output 为文件时生效）
+max_backups = 5
+```
+
+**`[LOG].format` 的坑**：底层是 loguru，占位符是 `{time}` / `{level}` / `{message}`
+这种花括号写法，**不是**标准库 logging 的 `%(asctime)s`。写成后者的话 loguru 会把它当
+普通文本原样打出来，每行日志变成一串字面量。所以 IPClick 会识别出这种写法、告警并忽略，
+而不是照用。
+
+例：`format = "[{time:YYYY-MM-DD HH:mm:ss}] {level: <8} | {message}"`
+
+## 从 Web 管理端改配置
+
+[Web 管理端](Web-Console#配置-config)的「配置」页可以改白名单内的行为配置，
+**写回 `ipclick.toml`**：定点文本替换，**保留注释与格式**，改动前留 `.bak`，
+写入用临时文件 + `os.replace`（断电不会留下半个配置文件）。
+
+**不可从网页修改**：`[SECURITY]` 全部、Web 自己的登录凭据、集群共享密钥与各节点 token、
+`[BROWSER].allow_scripts`。理由见 [Web 管理端](Web-Console#能改什么不能改什么)。
+
+## 排查配置问题
+
+```bash
+ipclick config-info
+```
+
+这个命令回答的是「**什么真生效了**」，而不是「配置文件里写了什么」——两者不一样：
+环境变量会覆盖、有些项有默认值、有些项写错了会被忽略。输出里包括绑定地址、
+TLS 与鉴权状态、每个机密的来源、限流设置、浏览器引擎与本体就绪状态、链路记录状态。
