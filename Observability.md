@@ -11,7 +11,7 @@ Web 管理端的「请求流」和统计就是看这个。
 [TRACE]
 memory_size = 500              # 内存里保留最近多少条；0 = 关掉内存缓冲
 sqlite_enabled = false         # 落盘。开了才能查历史与跨天统计
-sqlite_path = "ipclick-trace.db"
+sqlite_path = "ipclick-trace.{port}.db"   # {port} = 运行时实际监听端口，见下
 retention_days = 30            # 超期每小时清理一次；0 = 永久保留
 only_errors = false            # 只记失败的
 queue_size = 5000              # 写队列容量
@@ -29,6 +29,14 @@ record_url = true              # false = 只记 host
 
 SQLite 默认关，是因为多数人只需要"刚才发生了什么"，不该默认在工作目录里造一个数据库
 文件。要用 Web 端查历史就打开它。
+
+> **`{port}` 占位符（0.4）。** 同一目录用 `--port` 起多个实例时，这一项不岔开会让
+> 多个进程**静默**写同一个库——不报错、不提示，链路记录混在一起，界面上完全看不出来，
+> 用户以为在看单个实例的数据。`{port}` 会被替换成运行时实际生效的端口
+> （`--port` 覆盖之后的那个）。`[LOG].output` 同样支持。详见
+> [配置体系](Configuration#同一目录起多个实例port-占位符)。
+>
+> 真撞上了还会打一条明确告警，而不是静默合并。
 
 ## 记什么，不记什么
 
@@ -164,12 +172,26 @@ grpc_health_probe -addr=127.0.0.1:9527
 ```toml
 [LOG]
 level = "info"      # debug 会打完整请求内容
-output = "stdout"   # 或文件路径
+output = "stdout"   # stdout / 文件路径 / 目录（以 / 结尾），见下
 
 [LOG.rotation]
 max_size = 100
 max_backups = 5
 ```
+
+`output` 有三种写法：
+
+```toml
+output = "stdout"           # 只打控制台
+output = "logs/app.log"     # 写这个文件（没有扩展名时自动补 .log）
+output = "logs/"            # 以 / 结尾 = 写进这个**目录**，文件名用 ipclick.log
+```
+
+> **第三种在 0.3 是坏的**：`logs/` 会被当成"缺扩展名的文件名"，改写成同级的
+> `logs.log`，而 `logs/` 里空空如也，**且不报任何错**。日志是排障的基础设施，
+> 在这里静默配错的代价远大于别处。0.4 修了。
+>
+> `output` 也支持 `{port}` 占位符，同目录多实例时不岔开会静默抢写同一个文件。
 
 底层是 loguru。占位符是 `{time}` / `{level}` / `{message}` 这种花括号写法，**不是**
 标准库 logging 的 `%(asctime)s`——写成后者会被识别、告警并忽略，而不是照用（照用的话

@@ -149,8 +149,8 @@ refactor(web)!: 拆分 HTTP 层与页面业务逻辑
 5. 打标签并推：
 
 ```bash
-git tag -a v0.3.0 -m "v0.3.0"
-git push origin v0.3.0
+git tag -a v0.4.0 -m "v0.4.0"
+git push origin v0.4.0
 ```
 
 推标签会触发 `release.yml`：

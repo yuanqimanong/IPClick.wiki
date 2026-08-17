@@ -107,6 +107,26 @@ d.get(url, allowed_status_codes=[200, 404])
 
 并发闸门与 QPS 令牌桶对所有适配器统一生效，见[性能](Performance#按-host-限流)。
 
+## 装没装：现查，不用重启
+
+"这台机器上哪些适配器能用"是**每次现查**的，走 `importlib.util.find_spec()`——
+不执行模块代码，纯文件系统级探测。带来两个实际差别：
+
+- 在终端里 `pip install "ipclick[niquests]"` 之后，Web 管理端点一下「刷新状态」
+  就能用了，**不用重启服务**；
+- **卸载也能正确反映**。0.3 用的是模块级 `try: import`，真 import 过的模块留在
+  `sys.modules` 里，删掉磁盘上的包也不会让它消失，于是"装"看得见、"卸"看不见。
+
+真正的 import 仍然在执行路径上（第一次构造该适配器时），这一层只负责状态展示。
+
+「试一试」的适配器下拉框也跟着变了：**没装的不再从列表里消失**，而是置灰并标上安装
+命令。消失会让对着文档看的人以为文档和实现对不上，也不知道 IPClick 到底支持哪些。
+通用占位值 `browser` 单独标注"自动选择引擎"，不和真实适配器名混排——它不是第六个
+可选组件。
+
+装 / 卸也可以直接在 `/components` 页点按钮完成，见
+[Web 管理端 · 组件](Web-Console#组件-components)。
+
 ## 自定义适配器
 
 ```python
@@ -132,6 +152,7 @@ register_adapter(MyAdapter)
 | `适配器 'niquests' 需要额外依赖：pip install "ipclick[niquests]"` | 包没装 |
 | `引擎 camoufox 的浏览器本体未就绪，请执行 python -m camoufox fetch` | 包装了、浏览器本体没下 |
 | `下载器适配器 'xxx' 尚未支持，当前可用: …` | 名字拼错了 |
+| `本节点没有开启服务端转发…无法指定目标节点` | Web 端点名了目标节点，但本进程 `forward = "off"` |
 | `curl_cffi 之外的适配器不支持 impersonate=…` | 见上文 |
 
 这四种说法刻意区分开：「装一下就能用」「再下个浏览器」「改配置」「改代码」，

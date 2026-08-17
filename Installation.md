@@ -33,6 +33,22 @@ pip install "ipclick[linux]"   # curl_cffi + camoufox + patchright
 
 > **zsh 用户注意**：方括号会被当成 glob，必须加引号 —— `pip install "ipclick[niquests]"`。
 
+**0.4 起也可以在 Web 管理端点按钮装**：`/components` 页列出全部五个组件的两级安装
+状态，就地装 / 卸、下载浏览器本体，装完**不用重启进程**。见
+[Web 管理端 · 组件](Web-Console#组件-components)。
+
+### 版本区间
+
+各 extra 的版本区间写在 `pyproject.toml` 里，0.4 统一上调过一轮。有一条约束值得单独
+知道：
+
+> **`camoufox` 钉着 `playwright<1.61`。** 所以 IPClick 的 `[playwright]` 下限只提到
+> `>=1.60.0` 而不是当时最新的 1.62——提上去会让 `[camoufox]` 和 `[playwright]`
+> **直接互斥**（解析器报 unsatisfiable）。camoufox 是 Linux 上的默认引擎，为了追一个
+> 更新的 playwright 把它挤掉不划算。
+>
+> 只装 `[playwright]` 不装 camoufox 的话，区间上限 `<2.0.0` 允许你拿到最新版。
+
 ### 为什么没有 `[all]`
 
 四个浏览器内核全装是 70+ 个包和上 G 的浏览器本体，而一台机器只会用其中一个。
@@ -63,6 +79,13 @@ playwright install chromium     # playwright
 
 只做第一步的话，`ipclick config-info` 与 Web 管理端会明确显示
 **「包已装，浏览器本体未就绪」**，请求会直接报 `FAILED_PRECONDITION` 并告诉你该跑哪条命令。
+
+Web 管理端的 `/components` 页也能直接点「下载浏览器本体」——`camoufox fetch` 要下约
+1 GB，跑在后台并实时显示输出，不会把页面卡住。
+
+> **卸载的语义**：`pip uninstall camoufox` **不会**删掉 `~/.cache/camoufox` 里那 1 GB
+> 浏览器本体。Web 端的「卸载」同样只卸 Python 包，但会把本体的路径和体积摆出来告诉你
+> ——不说的话容易以为空间已经释放了。真要回收就自己删那个目录。
 
 > **为什么不让它自动下载？**
 >
@@ -142,5 +165,9 @@ ipclick config-info      # 逐项显示"什么真生效了"
 `config-info` 会告诉你：绑定地址、鉴权与 TLS 状态、**每个机密来自哪里**
 （环境变量 / 配置文件 / 未配置）、限流设置、浏览器引擎与**浏览器本体是否就绪**、
 链路记录状态。配错了的东西在这里一眼能看出来。
+
+> **0.4 起"装没装"是每次现查的**（走 `importlib.util.find_spec`，不执行模块代码）。
+> 这意味着在终端里装完 / 卸完，Web 管理端点一下「刷新状态」就能看到，不用重启进程。
+> 0.3 的探测结论固化在进程启动那一刻，卸载更是完全探测不出来。
 
 下一步：[快速开始](Quick-Start)。

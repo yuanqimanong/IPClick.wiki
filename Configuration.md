@@ -159,12 +159,25 @@ health_check = true   # 注册 grpc.health.v1（免鉴权，供 K8s 探针用）
 [LOG]
 level = "info"        # debug / info / warning / error
 format = ""           # 留空用内置格式
-output = "stdout"     # stdout 或文件路径
+output = "stdout"     # 三种写法见下
 
 [LOG.rotation]
 max_size = 100        # 单文件最大 MB（output 为文件时生效）
 max_backups = 5
 ```
+
+### `[LOG].output` 的三种写法
+
+```toml
+output = "stdout"           # 只打控制台（默认）；"stderr" 同理
+output = "logs/app.log"     # 写这个文件；没有扩展名时自动补 .log
+output = "logs/"            # 以斜杠结尾 = 写进这个**目录**，文件名用 ipclick.log
+```
+
+> **0.3 的第三种写法是坏的。** `output = "logs/"` 会被当成"缺扩展名的文件名"，
+> `logs` 被改写成同级的 `logs.log`，而 `logs/` 目录里空空如也——**且不报任何错**。
+> 用户以为配好了，真出问题时找不到日志在哪。0.4 修了：以 `/` 结尾、或指向一个已存在
+> 的目录，都视为目录。填明确文件名的行为不变。
 
 **`[LOG].format` 的坑**：底层是 loguru，占位符是 `{time}` / `{level}` / `{message}`
 这种花括号写法，**不是**标准库 logging 的 `%(asctime)s`。写成后者的话 loguru 会把它当
@@ -172,6 +185,49 @@ max_backups = 5
 而不是照用。
 
 例：`format = "[{time:YYYY-MM-DD HH:mm:ss}] {level: <8} | {message}"`
+
+## 同一目录起多个实例：`{port}` 占位符
+
+用 `--port` 就能把 gRPC 端口岔开，但有两项会**静默**撞车：
+
+| 配置项 | 撞车表现 |
+|---|---|
+| `[TRACE].sqlite_path` | 多实例写同一个库，链路记录混在一起，界面上完全看不出来 |
+| `[LOG].output` | 多进程抢写同一个日志文件 |
+| `[WEB].port` | 第二个实例的 Web 端起不来（这个**有**明确报错） |
+
+前两项不报错、不提示，比"起不来"糟得多——用户以为在看单个实例的数据，实际是多进程
+合并的结果。
+
+两项路径值都支持 `{port}` 占位符，替换成**运行时实际生效**的监听端口
+（`--port` 覆盖之后的那个，不是配置文件里的原始值）：
+
+```toml
+[TRACE]
+sqlite_path = "ipclick-trace.{port}.db"   # -> ipclick-trace.9528.db
+
+[LOG]
+output = "logs/{port}/app.log"            # 占位符在路径中间也行
+```
+
+`[WEB].port` 则补了命令行覆盖（gRPC 端口一直有 `--port`，Web 端此前没有）：
+
+```bash
+ipclick run --port 9528 --web-port 9531 -w
+```
+
+**为什么用占位符，而不是在代码里自动加端口后缀。** 自动加后缀会改掉已有部署里用户
+自己写死的路径——旧日志和 trace 数据看起来就像丢了。占位符则是：新用户从
+`ipclick init` / `ipclick -e` 拿到的模板默认就带 `{port}`，天然按端口分离；已有部署
+一个字符都不变。而且这条规则写在 toml 里是**看得见的**，不是藏在代码里的隐式行为。
+
+已有配置想要这个行为，手动把路径改成带 `{port}` 即可。
+
+> 即便如此，真撞上了还是会打一条明确告警——检测到目标库正被另一个进程写入时提醒一句，
+> 而不是静默合并。
+
+**范围**：主要影响"单机模拟多节点"的测试 / 开发场景。生产环境每台机器独立文件系统，
+不受影响。
 
 ## 从 Web 管理端改配置
 
@@ -181,6 +237,10 @@ max_backups = 5
 
 **不可从网页修改**：`[SECURITY]` 全部、Web 自己的登录凭据、集群共享密钥与各节点 token、
 `[BROWSER].allow_scripts`。理由见 [Web 管理端](Web-Console#能改什么不能改什么)。
+
+0.4 起配置页还能**生成**鉴权令牌 / Web 密码 / 集群共享密钥——只显示一次、服务端不保存，
+给出可以直接粘进 `.env` 的那一行。生成而不是写入，是因为机密的正规位置始终是 `.env`；
+集群共享密钥尤其不能自动写，每台各自生成一个就全对不上了。
 
 ## 排查配置问题
 

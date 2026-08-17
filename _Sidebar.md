@@ -1,4 +1,4 @@
-**[IPClick](Home)** `0.3.0`
+**[IPClick](Home)** `0.4.0`
 
 **上手**
 - [安装](Installation)

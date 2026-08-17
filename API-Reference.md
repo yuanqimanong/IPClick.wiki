@@ -260,7 +260,7 @@ ipclick -e toml                    # 输出 ipclick.toml 模板
 ipclick -e env                     # 输出 .env 模板
 
 ipclick init [-f] [-d DIR]         # 生成 ipclick.toml 与 .env
-ipclick run [-c FILE] [-p PORT] [--host ADDR] [-v] [-w]
+ipclick run [-c FILE] [-p PORT] [--host ADDR] [-v] [-w] [--web-port PORT]
 ipclick health [--host H] [-p PORT] [--service NAME] [--timeout S]
 ipclick config-info [-c FILE]
 ```
@@ -268,19 +268,43 @@ ipclick config-info [-c FILE]
 | 命令 | 干什么 |
 |---|---|
 | `init` | 生成配置。`.env` 是 600 权限并自动加进 `.gitignore` |
-| `run` | 起服务端。`-w` 同时起 Web 管理端并把登录信息打到控制台 |
+| `run` | 起服务端。`-w` 同时起 Web 管理端并把登录信息打到控制台；`--web-port` 覆盖 `[WEB].port`（0.4，同目录起多实例时必须岔开） |
 | `health` | 查 `grpc.health.v1` 状态，脚本里做探针用 |
 | `config-info` | **显示什么真生效了** —— 排查配置问题的第一步 |
 
 ## gRPC 协议
 
-服务名 `TaskService`，三个方法：
+服务名 `TaskService`，四个方法：
 
 | 方法 | 用途 |
 |---|---|
 | `Send` | 单个请求 |
 | `SendBatch` | 批量 |
 | `SendStream` | 流式下载（**不转发**） |
+| `Ping` | 节点探测（0.4 新增）——验连通性与鉴权，**不做任何业务动作** |
+
+`Ping` 的存在是因为 `grpc.health.v1` 回答不了"鉴权对不对"：健康检查刻意免鉴权
+（编排系统的探针通常拿不到密钥），于是"连不上"和"连上了但令牌不对"在它眼里长得
+一模一样，而这两件事的排查方向完全相反。`Ping` 走正常鉴权通路，能收到响应就说明
+这一跳的令牌是对的。
+
+```protobuf
+message PingReq  { string from_node = 1; }        // 发起方 id，纯诊断用
+message PingResp {
+  string node_id = 1;        // 对端自报的节点 id
+  string version = 2;        // 对端的 IPClick 版本
+  bool   auth_required = 3;  // 对端**是否启用了鉴权**（false = 谁都能调它）
+  bool   forward = 4;        // 对端是否开着服务端转发
+  int64  uptime_seconds = 5;
+  int32  in_flight = 6;      // 对端在途请求数
+}
+```
+
+`auth_required` 单独一位是必要的：探测成功本身分不清"我的令牌对"和"它根本不验"。
+
+对 0.3 的节点调 `Ping` 会返回 `UNIMPLEMENTED`——但能走到方法查找这一步，说明鉴权
+拦截器已经放行了，所以那**恰恰证明令牌是对的**。调用方应当据此区分，而不是当成失败。
+Web 管理端的[「测试连接」](Web-Console#测试连接)就是这么处理的。
 
 `.proto` 在 [`src/ipclick/dto/proto/task.proto`](https://github.com/yuanqimanong/IPClick/blob/master/src/ipclick/dto/proto/task.proto)。
 其它语言可以直接用它生成客户端。
