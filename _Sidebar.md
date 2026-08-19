@@ -3,6 +3,7 @@
 **上手**
 - [安装](Installation)
 - [快速开始](Quick-Start)
+- [命令行](CLI)
 - [配置体系](Configuration)
 
 **功能**
