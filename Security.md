@@ -48,7 +48,7 @@ allowlist = ["10.0.0.5", "internal-api.corp"]   # 确实要放行的
 只允许 `http` / `https`。`file://`、`gopher://`、`dict://` 这些是 SSRF 的经典放大器。
 不在白名单里的协议会得到 `ValidationError`，**在发出去之前**就被拦掉。
 
-### ⚠️ `automation_script` 会绕过这一整套
+### `automation_script` 会绕过这一整套
 
 页面里的 JS 自己发的请求，走的是浏览器的网络栈，`[SECURITY]` 的 URL 策略对它
 **完全不起作用**。
@@ -201,16 +201,16 @@ ipclick config-info
 - 无默认口令，不设就随机生成
 - CSRF、`HttpOnly` + `SameSite=Strict`、登录限速
 - CSP `default-src 'none'`；**`script-src` 用内联脚本的 sha256 哈希**，
-  不是 `'unsafe-inline'`（0.4 页面里开始有 JS 了）——注入进来的 `<script>` 哈希对不上
+  不是 `'unsafe-inline'`——注入进来的 `<script>` 哈希对不上
   就执行不了。`connect-src 'self'` 把 fetch 限死在本源
-- **从不显示任何机密**。0.4 的「生成凭据」也不破这条：生成的值只在那一次响应里出现，
+- **从不显示任何机密**。「生成凭据」也不破这条：生成的值只在那一次响应里出现，
   服务端不保存、不写进任何文件
 - **安全边界不可从网页修改** —— `[SECURITY]` 全部、Web 自己的凭据、集群密钥、
   `allow_scripts`。攻破 Web 登录不该等于能关掉 SSRF 防护
 
-**0.4 放开的一项：能装 / 卸可选组件。** 0.3 刻意不给（"装依赖要在机器上执行命令，
-那是网页最不该有的能力"）。改变判断的理由是：这个界面**已经**能改配置、能代发任意
-请求，再加上"装它自己声明过的那五个可选依赖"没有实质性地扩大攻击面。约束仍然在：
+**唯一放开的一项：能装 / 卸可选组件。** "装依赖要在机器上执行命令"值得停一下，
+放开它的理由是：这个界面**已经**能改配置、能代发任意请求，再加上"装它自己声明过的
+那五个可选依赖"没有实质性地扩大攻击面。约束仍然在：
 
 - 包名只能来自**白名单常量**，表单传来的值必须精确匹配，绝不拼接；
 - 命令以**列表**形式交给 `subprocess`（`shell=False`），做不到"执行任意命令"；
@@ -267,3 +267,9 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 
 发现漏洞请**不要**开公开 issue，改用
 [GitHub 私密安全通报](https://github.com/yuanqimanong/IPClick/security/advisories/new)。
+
+## 下一步
+
+- 上线前逐项对一遍 → 本页的[生产环境清单](#生产环境清单)
+- 网页那一侧的边界 → [Web 管理端](Web-Console#能改什么不能改什么)
+- 集群节点之间怎么互信 → [集群](Cluster#集群鉴权)

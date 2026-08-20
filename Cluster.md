@@ -63,9 +63,9 @@ probe_timeout = 3
 max_failover = 2          # 一次请求最多换几个节点
 
 nodes = [
-    { id = "node-101", address = "192.168.1.101:9527", region = "us-east-1", zone = "1a", weight = 100 },
-    { id = "node-102", address = "192.168.1.102:9527" },
-    { id = "node-103", address = "192.168.1.103:9527", token = "..." },
+    { id = "node-101", address = "192.168.1.101:9528", region = "us-east-1", zone = "1a", weight = 100 },
+    { id = "node-102", address = "192.168.1.102:9528" },
+    { id = "node-103", address = "192.168.1.103:9528", token = "..." },
 ]
 ```
 
@@ -115,7 +115,7 @@ IPCLICK_CLUSTER_SECRET=<一串随机>
 [CLUSTER.discovery]
 mode = "static"          # static / dns
 dns_name = ""            # 例如 "ipclick.default.svc.cluster.local"
-port = 9527
+port = 9528
 refresh_interval = 30    # 0 = 只在启动时解析一次
 ```
 
@@ -167,11 +167,11 @@ mode = "cluster"
 [CLUSTER]
 forward = "on"
 nodes = [
-    { id = "n1", address = "10.0.0.1:9527" },
-    { id = "n2", address = "10.0.0.2:9527" },
-    { id = "n3", address = "10.0.0.3:9527" },
-    { id = "n4", address = "10.0.0.4:9527" },
-    { id = "n5", address = "10.0.0.5:9527" },
+    { id = "n1", address = "10.0.0.1:9528" },
+    { id = "n2", address = "10.0.0.2:9528" },
+    { id = "n3", address = "10.0.0.3:9528" },
+    { id = "n4", address = "10.0.0.4:9528" },
+    { id = "n5", address = "10.0.0.5:9528" },
 ]
 ```
 
@@ -184,7 +184,7 @@ IPCLICK_CLUSTER_SELF_ID=n1       # n2 / n3 / n4 / n5
 调用方：
 
 ```python
-Downloader(host="10.0.0.1", port=9527, token="<n1 的派生令牌>")
+Downloader(host="10.0.0.1", port=9528, token="<n1 的派生令牌>")
 ```
 
 A 挂了就把 host 改成 `10.0.0.2`，不用动任何节点的配置。
@@ -201,7 +201,7 @@ forward = "on"
 [CLUSTER.discovery]
 mode = "dns"
 dns_name = "ipclick.default.svc.cluster.local"   # headless Service
-port = 9527
+port = 9528
 refresh_interval = 30
 ```
 
@@ -225,17 +225,24 @@ Web 管理端有登录、能试请求、能改白名单内的配置。）
 
 ## 客户端 API
 
-```python
-from ipclick import ClusterDownloader, create_client
+推荐用 `create_client()`，让配置决定形态，代码里不写死单机还是集群：
 
-# 显式
-with ClusterDownloader() as d:
+```python
+from ipclick import create_client
+
+with create_client() as d:        # 按 [GENERAL].mode 给单机或集群客户端
     resp = d.get("https://example.com")
     print(resp.trace.node_id)     # 实际哪台执行的
+```
 
-# 或让配置决定
-with create_client() as d:        # 按 [GENERAL].mode
-    ...
+要显式指定就从子模块导入——`ClusterDownloader` **不在 `ipclick` 顶层导出**：
+
+```python
+from ipclick.cluster.client import ClusterDownloader
+
+with ClusterDownloader() as d:
+    resp = d.get("https://example.com")
+    print(resp.trace.node_id)
 ```
 
 `mode = "cluster"` 却没配任何节点会**直接报错**，不会静默退回单机——静默退回会让你以为
@@ -243,16 +250,13 @@ with create_client() as d:        # 按 [GENERAL].mode
 
 ## 从 Web 管理端管节点
 
-[Web 管理端](Web-Console#节点-nodes)的 `/nodes` 页可以增删改节点，写回
-`[CLUSTER].nodes`。0.4 的三处变化都直接影响加机器这件事：
+[Web 管理端](Web-Console#集群节点管理)的 `/nodes` 页可以增删改节点，写回
+`[CLUSTER].nodes`。有三处直接影响"加一台机器"这件事：
 
 ### 1. 保存即生效，不用重启
 
-0.3 里保存只是改文件，页面上明写着"改完需要重启才生效"——真正在路由的
-`ClusterConfig` 与 `NodePool` 在构造时就建好存死了，生命周期等于进程生命周期。
-
-0.4 保存完会原地重建它们：新节点立刻参与转发轮询，被移除或改了地址的节点连接会被
-关掉。重建时按 id **复用已有的节点状态**——直接重建会把健康计数清零，那样
+保存完会原地重建 `ClusterConfig` 与 `NodePool`：新节点立刻参与转发轮询，被移除或改了
+地址的节点连接会被关掉。重建时按 id **复用已有的节点状态**——直接重建会把健康计数清零，那样
 "连续 N 次才切状态"的判定永远达不到，[熔断与恢复](#健康检查与故障转移)双双失效。
 
 热更新覆盖节点列表、权重、策略、阈值；监听端口这类要重建 gRPC server 的项不在范围内
@@ -263,7 +267,7 @@ with create_client() as d:        # 按 [GENERAL].mode
 
 每行一个按钮，只验连通性与集群内部鉴权，**不发业务请求**。
 
-0.3 里加完节点只能等真实流量转过去才发现连不上，而那时错误已经混在业务失败里了。
+否则加完节点只能等真实流量转过去才发现连不上，而那时错误已经混在业务失败里了。
 
 | 结果 | 去查什么 |
 |---|---|
@@ -275,8 +279,8 @@ with create_client() as d:        # 按 [GENERAL].mode
 密钥），所以在它眼里"那台机器没起来"和"起来了但我的令牌不对"长得一模一样——而这两件
 事的排查方向完全相反。
 
-所以探两层：健康检查回答"连得上吗"，0.4 新增的 **`Ping` RPC**（走鉴权、不做任何业务
-动作）回答"令牌对吗"。第二层的返回码就是结论：
+所以探两层：健康检查回答"连得上吗"，**`Ping` RPC**（走鉴权、不做任何业务动作）
+回答"令牌对吗"。第二层的返回码就是结论：
 
 | 返回 | 结论 |
 |---|---|
@@ -311,3 +315,9 @@ with Downloader(host="10.0.0.1") as d:
 
 想确定性地验证某一台，用[试一试](Web-Console#指定目标节点)的"目标节点"下拉点名，
 比连点几次靠轮询命中可靠得多。
+
+## 下一步
+
+- 在代码里怎么用 → [SDK 用法](SDK-Usage#建一个客户端)
+- 节点鉴权配不对 → [故障排查](Troubleshooting#集群)
+- 从网页上管节点 → [Web 管理端](Web-Console#集群节点管理)

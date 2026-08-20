@@ -48,9 +48,10 @@ d.get(url, adapter="niquests")
 1. **目标站点走 HTTP/3**。QUIC 在移动网络和高丢包链路上明显更快。
 2. **对方不做指纹检测**（自家 API、公开接口），此时不需要 curl_cffi 的伪装开销。
 
-> 0.3.0 起 `requests` 和 `httpx` 两个适配器都**已移除**。旧代码传这两个名字会得到一条
-> 明确的迁移提示（"请改用 niquests"），而不是笼统的"不支持"。protobuf 枚举值保留并标了
-> `deprecated`，不会被复用——旧客户端连新服务端时报的是有用的话。
+> `requests` 和 `httpx` 两个适配器**不存在**——它们的能力被 niquests 覆盖，且 niquests
+> 还多支持 HTTP/3，维护两套等价实现不划算。传这两个名字会得到一条明确的迁移提示
+> （"请改用 niquests"），而不是笼统的"不支持"。protobuf 枚举值保留并标了 `deprecated`，
+> 不会被复用——老客户端连上来时报的是有用的话。
 
 ## 通用 vs 点名
 
@@ -114,7 +115,7 @@ d.get(url, allowed_status_codes=[200, 404])
 
 - 在终端里 `pip install "ipclick[niquests]"` 之后，Web 管理端点一下「刷新状态」
   就能用了，**不用重启服务**；
-- **卸载也能正确反映**。0.3 用的是模块级 `try: import`，真 import 过的模块留在
+- **卸载也能正确反映**。这里不能用模块级 `try: import`——真 import 过的模块留在
   `sys.modules` 里，删掉磁盘上的包也不会让它消失，于是"装"看得见、"卸"看不见。
 
 真正的 import 仍然在执行路径上（第一次构造该适配器时），这一层只负责状态展示。
@@ -148,7 +149,7 @@ register_adapter(MyAdapter)
 
 | 报错 | 含义 |
 |---|---|
-| `适配器 'httpx' 已移除：请改用 niquests…` | 0.3.0 移除了它 |
+| `适配器 'httpx' 已移除：请改用 niquests…` | 这个适配器不存在，用 niquests |
 | `适配器 'niquests' 需要额外依赖：pip install "ipclick[niquests]"` | 包没装 |
 | `引擎 camoufox 的浏览器本体未就绪，请执行 python -m camoufox fetch` | 包装了、浏览器本体没下 |
 | `下载器适配器 'xxx' 尚未支持，当前可用: …` | 名字拼错了 |
@@ -157,3 +158,9 @@ register_adapter(MyAdapter)
 
 这四种说法刻意区分开：「装一下就能用」「再下个浏览器」「改配置」「改代码」，
 对应的处理动作完全不同。
+
+## 下一步
+
+- 怎么在代码里点名适配器 → [SDK 用法](SDK-Usage#指定适配器)
+- 要真浏览器 → [浏览器渲染](Browser-Rendering)
+- 装不上 / 报"需要额外依赖" → [安装](Installation) 与 [故障排查](Troubleshooting#依赖与安装)

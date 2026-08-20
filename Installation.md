@@ -33,19 +33,21 @@ pip install "ipclick[linux]"   # curl_cffi + camoufox + patchright
 
 > **zsh 用户注意**：方括号会被当成 glob，必须加引号 —— `pip install "ipclick[niquests]"`。
 
-**0.4 起也可以在 Web 管理端点按钮装**：`/components` 页列出全部五个组件的两级安装
+**也可以在 Web 管理端点按钮装**：`/components` 页列出全部五个组件的两级安装
 状态，就地装 / 卸、下载浏览器本体，装完**不用重启进程**。见
 [Web 管理端 · 组件](Web-Console#组件-components)。
 
 ### 版本区间
 
-各 extra 的版本区间写在 `pyproject.toml` 里，0.4 统一上调过一轮。有一条约束值得单独
-知道：
+各 extra 的版本区间写在 `pyproject.toml` 里。有一条约束值得单独知道：
 
-> **`camoufox` 钉着 `playwright<1.61`。** 所以 IPClick 的 `[playwright]` 下限只提到
-> `>=1.60.0` 而不是当时最新的 1.62——提上去会让 `[camoufox]` 和 `[playwright]`
-> **直接互斥**（解析器报 unsatisfiable）。camoufox 是 Linux 上的默认引擎，为了追一个
-> 更新的 playwright 把它挤掉不划算。
+> **`camoufox` 钉着 `playwright<1.61`，所以 `[camoufox]` 和 `[playwright]` 真的互斥。**
+> 这一点在 `pyproject.toml` 的 `[tool.uv].conflicts` 里显式声明了出来，uv 会为两者
+> **各解一份依赖**——于是 `[playwright]` 能跟上上游（当前 `>=1.62.0`），同时
+> `[camoufox]` 仍然装得上它自己那份 `playwright<1.61`。
+>
+> 代价是 **`--all-extras` 用不了**（它会同时点亮这两个互斥 extra 而直接失败），
+> 装可选适配器时要逐个 `--extra` 列出。
 >
 > 只装 `[playwright]` 不装 camoufox 的话，区间上限 `<2.0.0` 允许你拿到最新版。
 
@@ -142,7 +144,7 @@ uv run python src/ipclick/dto/proto/generate.py
 
 ```bash
 docker build -f docker/Dockerfile -t ipclick .
-docker run -p 9527:9527 \
+docker run -p 9528:9528 \
   -v "$PWD/ipclick.toml:/app/ipclick.toml:ro" \
   --env-file .env \
   ipclick
@@ -166,8 +168,12 @@ ipclick config-info      # 逐项显示"什么真生效了"
 （环境变量 / 配置文件 / 未配置）、限流设置、浏览器引擎与**浏览器本体是否就绪**、
 链路记录状态。配错了的东西在这里一眼能看出来。
 
-> **0.4 起"装没装"是每次现查的**（走 `importlib.util.find_spec`，不执行模块代码）。
+> **"装没装"是每次现查的**（走 `importlib.util.find_spec`，不执行模块代码）。
 > 这意味着在终端里装完 / 卸完，Web 管理端点一下「刷新状态」就能看到，不用重启进程。
-> 0.3 的探测结论固化在进程启动那一刻，卸载更是完全探测不出来。
+> 换成模块级 `try: import` 的话，结论会固化在进程启动那一刻，卸载更是完全探测不出来。
 
-下一步：[快速开始](Quick-Start)。
+## 下一步
+
+- 装好了，跑第一个请求 → [快速开始](Quick-Start)
+- 六个适配器怎么选 → [适配器](Adapters)
+- 浏览器本体下不下来 → [故障排查](Troubleshooting#依赖与安装)

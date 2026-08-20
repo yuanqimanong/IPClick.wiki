@@ -1,7 +1,7 @@
 # IPClick
 
-**一个 gRPC 分布式 HTTP 请求代理。** 把「发 HTTP 请求」这件事变成一个可以跨机器调度的
-服务：调用方说要抓哪个网址，服务端用合适的适配器去抓——普通 HTTP、带 TLS 指纹伪装的、
+**一个 gRPC 分布式 HTTP 请求代理。** 把「发 HTTP 请求」变成一个可以跨机器调度的服务：
+调用方说要抓哪个网址，服务端用合适的适配器去抓——普通 HTTP、带 TLS 指纹伪装的、
 或者真起一个浏览器把 JS 跑完再取 DOM。
 
 ```python
@@ -13,19 +13,7 @@ with Downloader() as d:
     print(resp.trace.node_id, resp.trace.adapter, resp.trace.attempts)
 ```
 
-## 它解决什么问题
-
-| 你想做的事 | IPClick 怎么做 |
-|---|---|
-| 从多台机器的出口 IP 发请求 | [集群](Cluster)：任务打给任一节点，按策略分发到其余节点执行 |
-| 目标站点认 TLS 指纹 | 默认适配器 `curl_cffi` 自带浏览器指纹伪装 |
-| 页面内容要 JS 跑完才有 | [浏览器渲染](Browser-Rendering)：四个引擎可选，返回渲染后的 DOM |
-| 想知道刚才那个请求为什么 403 | [链路记录](Observability)：每个请求记一条，Web 端可查 |
-| 不想把对方站点打挂 | [按 host 限流](Performance#按-host-限流)：并发与 QPS 双闸门 |
-| 服务端不能被当成内网跳板 | [SSRF 防护](Security#1-ssrf-防护)：协议白名单 + 内网/元数据地址拦截 |
-| 想在网页上把可选组件装上 | [Web 管理端](Web-Console#组件-components)：装 / 卸 / 下浏览器本体，不用重启 |
-
-## 五分钟上手
+## 三分钟跑起来
 
 ```bash
 pip install ipclick          # 17 个包，只带默认适配器
@@ -33,20 +21,66 @@ ipclick init                 # 生成 ipclick.toml 与 .env（600 权限）
 ipclick run -w               # 起服务 + Web 管理端
 ```
 
-控制台会打出 Web 管理端地址与登录信息。然后：
+控制台会打出 Web 管理端地址与登录信息。另开一个终端：
 
-```python
-from ipclick import Downloader
-
-with Downloader() as d:                       # 不配置就连本机
-    print(d.get("https://example.com").status_code)
+```bash
+ipclick fetch https://example.com --json
 ```
 
-详见 [快速开始](Quick-Start)。
+逐步说明见 [快速开始](Quick-Start)。
+
+## 我想做的事，在哪一页
+
+**发请求**
+
+| | |
+|---|---|
+| 用 Python 发请求 | [SDK 用法](SDK-Usage) |
+| 用命令行 / 在脚本里发请求 | [命令行](CLI) |
+| 在网页上点一下就发一次 | [Web 管理端 → 试一试](Web-Console#试一试-test) |
+| 照着现成例子改 | [示例集](Recipes) |
+
+**抓不到想要的内容**
+
+| | |
+|---|---|
+| 页面内容要 JS 跑完才有 | [浏览器渲染](Browser-Rendering) |
+| 目标站点认 TLS 指纹 | 默认适配器 `curl_cffi` 自带伪装，见[适配器](Adapters#curl_cffi--默认) |
+| 要 HTTP/2 或 HTTP/3 | [适配器 → niquests](Adapters#niquests--http2-与-http3) |
+| 需要在页面里点按钮、填表单 | [在页面里执行 JS](Browser-Rendering#在页面里执行-js) |
+| 要下大文件 / 断点续传 | [SDK 用法 → 流式与续传](SDK-Usage#流式下载) |
+
+**要多台机器 / 换出口 IP**
+
+| | |
+|---|---|
+| 从多台机器的出口 IP 发请求 | [集群](Cluster) |
+| 走代理换 IP | [SDK 用法 → 代理](SDK-Usage#代理) |
+| 指定某个请求打到哪台机器 | [集群 → 点名目标节点](Cluster#3-试一试可以点名目标节点) |
+
+**线上运维**
+
+| | |
+|---|---|
+| 刚才那个请求为什么 403 | [链路记录](Observability) |
+| 不想把对方站点打挂 | [按 host 限流](Performance#按-host-限流) |
+| 服务端不能被当成内网跳板 | [SSRF 防护](Security#1-ssrf-防护) |
+| 吞吐上不去 | [性能与容量](Performance#服务端并发模型) |
+| 出问题了，从哪查 | [故障排查](Troubleshooting) |
+| 某个配置项是干嘛的 | [配置体系](Configuration) |
+
+**其它**
+
+| | |
+|---|---|
+| 想在网页上把可选组件装上 | [Web 管理端 → 组件](Web-Console#组件-components) |
+| 让 AI 代理会用 IPClick | [命令行 → 给 AI 用](CLI#给-ai-用) |
+| 想改这个项目 | [开发与发布](Development) |
+| 类型与签名 | [API 参考](API-Reference) |
 
 ## 设计上的几条硬规矩
 
-这些规矩贯穿整个代码库，读代码前知道它们会省很多事：
+这些规矩贯穿整个代码库，读代码或排查问题前知道它们会省很多事：
 
 1. **配置错误必须报错，绝不静默降级。** `mode = "cluster"` 却没配节点 → 直接失败，
    而不是悄悄退回单机。静默降级的问题会在你最需要它工作的时候才暴露。
@@ -59,30 +93,11 @@ with Downloader() as d:                       # 不配置就连本机
 5. **可观测性数据绝不反压业务。** 链路记录写盘跟不上就丢弃并计数，
    **丢了要能看见**——静默丢弃比丢弃更糟。
 
-## 从哪开始读
+## 按角色的阅读路径
 
-- 第一次用 → [安装](Installation) → [快速开始](Quick-Start)
-- 要部署到多台机器 → [集群](Cluster)
-- 要抓 JS 渲染的页面 → [浏览器渲染](Browser-Rendering)
-- 线上出问题了 → [故障排查](Troubleshooting)
-- 想知道某个配置项干嘛的 → [配置体系](Configuration)
-- 想改这个项目 → [开发与发布](Development)
-
-## 版本
-
-当前 **0.4.0**。完整变更见仓库里的
-[CHANGELOG.md](https://github.com/yuanqimanong/IPClick/blob/master/CHANGELOG.md)。
-
-**0.4.0** 主要是 Web 管理端从"能看能改"变成"能装能修"：
-
-- 布局大改版（左导航 + 主内容 + 右状态栏）+ 明暗主题切换
-- 可以从页面上**装 / 卸可选组件**，安装状态不重启也能刷新（连卸载都能正确反映）
-- 集群节点**保存即生效**，不用再重启
-- 节点「[测试连接](Web-Console#测试连接)」能分清"连不上"和"鉴权不通过"
-- 「试一试」可以粘 curl 自动填表、可以点名目标节点
-- 修了一个确凿 bug：`[LOG].output` 填目录时被静默改写成同级文件
-
-升级前请看 CHANGELOG 的「破坏性变更」一节——那里有 `[LOG].output` 的行为变化。
-
-**0.3.0** 是一次较大的改动：集群新增「服务端转发」形态、Prometheus 换成内置链路记录、
-Web 管理端从只读看板变成可配置可试请求的管理界面，并移除了 `httpx` 适配器。
+- **第一次用** → [安装](Installation) → [快速开始](Quick-Start) → [示例集](Recipes)
+- **写代码调它** → [SDK 用法](SDK-Usage) → [API 参考](API-Reference)
+- **要部署上线** → [配置体系](Configuration) → [安全](Security) → [性能与容量](Performance)
+- **多机部署** → [集群](Cluster)
+- **线上出问题** → [故障排查](Troubleshooting) → [链路记录](Observability)
+- **改这个项目** → [开发与发布](Development)

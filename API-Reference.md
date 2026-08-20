@@ -3,21 +3,34 @@
 ## 客户端
 
 ```python
-from ipclick import Downloader, ClusterDownloader, create_client
+from ipclick import Downloader, create_client, get_downloader, downloader
+```
+
+`ClusterDownloader` **不在顶层导出**，要直接用它得从子模块导入
+（多数情况下用 `create_client()` 就够了，见下）：
+
+```python
+from ipclick.cluster.client import ClusterDownloader
 ```
 
 ### `Downloader`
 
 ```python
 Downloader(
-    host: str = "127.0.0.1",
-    port: int = 9527,
+    config_path: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
     token: str | None = None,
-    ...
+    tls: TLSSettings | None = None,
 )
 ```
 
-不传参数时按[配置体系](Configuration)解析。用 `with` 或显式 `close()`。
+**每个参数默认都是 `None`，意思是"这一项去配置里取"**，而不是"用某个硬编码值"。
+都不传就完全按[配置体系](Configuration)解析（最终默认是 `127.0.0.1:9528`）。
+用 `with` 或显式 `close()` 关闭。
+
+另外两个拿客户端的方式——进程级单例 `get_downloader()` 和模块级懒加载对象
+`downloader`——见 [SDK 用法](SDK-Usage#建一个客户端)。
 
 ### `create_client()`
 
@@ -234,7 +247,7 @@ r.stats(days=7)
 ```python
 from ipclick.server import serve
 
-serve(config_path="ipclick.toml", host="0.0.0.0", port=9527)
+serve(config_path="ipclick.toml", host="0.0.0.0", port=9528)
 ```
 
 自定义适配器：
@@ -281,7 +294,7 @@ ipclick config-info [-c FILE]
 | `Send` | 单个请求 |
 | `SendBatch` | 批量 |
 | `SendStream` | 流式下载（**不转发**） |
-| `Ping` | 节点探测（0.4 新增）——验连通性与鉴权，**不做任何业务动作** |
+| `Ping` | 节点探测——验连通性与鉴权，**不做任何业务动作** |
 
 `Ping` 的存在是因为 `grpc.health.v1` 回答不了"鉴权对不对"：健康检查刻意免鉴权
 （编排系统的探针通常拿不到密钥），于是"连不上"和"连上了但令牌不对"在它眼里长得
@@ -302,7 +315,7 @@ message PingResp {
 
 `auth_required` 单独一位是必要的：探测成功本身分不清"我的令牌对"和"它根本不验"。
 
-对 0.3 的节点调 `Ping` 会返回 `UNIMPLEMENTED`——但能走到方法查找这一步，说明鉴权
+对不认识 `Ping` 的旧节点调它会返回 `UNIMPLEMENTED`——但能走到方法查找这一步，说明鉴权
 拦截器已经放行了，所以那**恰恰证明令牌是对的**。调用方应当据此区分，而不是当成失败。
 Web 管理端的[「测试连接」](Web-Console#测试连接)就是这么处理的。
 
@@ -311,10 +324,16 @@ Web 管理端的[「测试连接」](Web-Console#测试连接)就是这么处理
 
 几处协议上的约定：
 
-- **`data` 是 `bytes`**（0.3.0 从 `string` 改的）。这个方向的改动**是 wire 兼容的**——
-  两者在 protobuf 上编码完全相同。
+- **`data` 是 `bytes`** 而不是 `string`。两者在 protobuf 上编码完全相同，所以这两个
+  类型之间的改动是 wire 兼容的。
 - **移除的字段号进 `reserved`**，不复用。旧客户端发来时不会被误解成别的字段。
 - **移除的适配器枚举值标 `deprecated` 而不是删掉**，所以旧客户端传 `HTTPX` 时能得到
   "已移除，请改用 niquests"这样一句有用的话，而不是"未知枚举值"。
 - **`optional` 显式 presence** 用来区分"没传"和"传了默认值"——`verify` 那个 bug
   就是这个区别没处理好造成的。
+
+## 下一步
+
+- 带讲解的用法 → [SDK 用法](SDK-Usage)
+- 按场景的例子 → [示例集](Recipes)
+- 改协议的规矩 → [开发与发布](Development#改协议)

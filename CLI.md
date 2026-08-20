@@ -1,6 +1,7 @@
 # 命令行
 
-`ipclick` 一共 20 条命令，按**阶段**分三组——这也是 `ipclick --help` 里的分法：
+`ipclick` 有 **11 个顶层命令**（其中 `trace` / `node` / `component` / `config` / `skill`
+各带子命令，算到底一共 19 条），按**阶段**分三组——这也是 `ipclick --help` 里的分法：
 
 - **部署**：给人用的。装好、起起来、确认活着。`init` / `run` / `health` / `config-info`
 - **调用**：给程序（尤其是 AI）用的。全部支持 `--json`，退出码分类。
@@ -229,3 +230,9 @@ ipclick skill install -d .cursor/rules                        # 或装到别的�
 技能包随 wheel 分发而不是写在 README 里，是为了保证模型拿到的用法说明和**这台机器上装
 的这个版本**一致——版本一升级，重装一次技能包，用法说明跟着变。Web 管理端也提供同一份：
 登录后打开 `/skill`，或直接下载 `/skill.md`。
+
+## 下一步
+
+- 用 Python 而不是命令行 → [SDK 用法](SDK-Usage)
+- 现成命令片段 → [示例集](Recipes#在-shell--ci-里用)
+- 退出码 3 / 4 是什么意思 → [故障排查](Troubleshooting)

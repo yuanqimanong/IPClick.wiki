@@ -24,14 +24,14 @@ ipclick -e env       # 输出 .env 模板
 ```bash
 ipclick run                       # 只有 gRPC
 ipclick run -w                    # 再带上 Web 管理端
-ipclick run -p 9527 --host 0.0.0.0
+ipclick run -p 9528 --host 0.0.0.0
 ipclick run -c /path/to/other.toml
 ```
 
 启动日志会告诉你几件要紧的事：
 
 ```
-IPClick server started on 127.0.0.1:9527 with 100 workers
+IPClick server started on 127.0.0.1:9528 with 100 workers
 传输层：未启用（明文）
 未配置鉴权令牌，任何能连到本端口的调用方都可以使用本服务。
 ```
@@ -43,7 +43,7 @@ IPClick server started on 127.0.0.1:9527 with 100 workers
 
 ```
 ==============================================================
-  IPClick Web 管理端: http://127.0.0.1:9530/
+  IPClick Web 管理端: http://127.0.0.1:9527/
   用户名: admin
   密码:   N8mSKkdPbpiGzB128At3
 
@@ -59,7 +59,7 @@ IPClick server started on 127.0.0.1:9527 with 100 workers
 ```python
 from ipclick import Downloader
 
-with Downloader() as d:              # 不配置就连 127.0.0.1:9527
+with Downloader() as d:              # 不配置就连 127.0.0.1:9528
     resp = d.get("https://example.com")
     print(resp.status_code)          # 200
     print(resp.text[:100])
@@ -71,7 +71,7 @@ with Downloader() as d:              # 不配置就连 127.0.0.1:9527
 连远程服务端：
 
 ```python
-Downloader(host="10.0.0.1", port=9527, token="...")
+Downloader(host="10.0.0.1", port=9528, token="...")
 ```
 
 或者交给配置决定（推荐，代码里不写死地址）：
@@ -115,17 +115,17 @@ with Downloader() as d:
 ## 5. 大文件与批量
 
 ```python
-# 流式：响应体不进内存
-s = d.stream("https://example.com/big.zip")
-print(s.status_code, s.content_length)
-with open("big.zip", "wb") as f:
-    for chunk in s:
-        f.write(chunk)
+# 流式：响应体不进内存。一定要用 with——提前 break 时它会取消服务端那次抓取
+with d.stream("https://example.com/big.zip") as s:
+    print(s.status_code, s.content_length)
+    with open("big.zip", "wb") as f:
+        for chunk in s:
+            f.write(chunk)
 
 # 断点续传（自动 Range + If-Range）
 from ipclick.resume import download_to_file
 result = download_to_file(d, "https://example.com/big.zip", "big.zip")
-print(result.total_bytes, result.resumed)
+print(result.total_bytes, result.attempts, result.restarts)
 
 # 批量：一次 RPC，按完成顺序返回
 from ipclick import DownloadTask
@@ -148,7 +148,10 @@ async def main():
 asyncio.run(main())
 ```
 
-接口与同步版一一对应。注意**服务端仍是同步的**（一请求一线程），异步只在客户端这一侧。
+接口与同步版一一对应。
+
+服务端**默认**是一请求一线程，异步只在客户端这一侧；想让服务端也跑协程就开
+`[SERVER].async_mode`（实验性），见[性能与容量](Performance#服务端并发模型)。
 
 ## 7. 错误怎么表现
 
@@ -174,6 +177,8 @@ Downloader(token="wrong").get("https://x.com")   # AuthenticationError
 
 ## 下一步
 
+- **照着现成场景改** → [示例集](Recipes)
+- **每个参数的确切含义** → [SDK 用法](SDK-Usage)
 - 想知道每个配置项干嘛的 → [配置体系](Configuration)
 - 要抓 JS 渲染的页面 → [浏览器渲染](Browser-Rendering)
 - 要多台机器分担 → [集群](Cluster)
