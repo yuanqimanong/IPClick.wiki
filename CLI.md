@@ -1,7 +1,8 @@
 # 命令行
 
 `ipclick` 有 **11 个顶层命令**（其中 `trace` / `node` / `component` / `config` / `skill`
-各带子命令，算到底一共 19 条），按**阶段**分三组——这也是 `ipclick --help` 里的分法：
+各带子命令，算到底一共 19 条）。`--help` 只按字母平铺列出，下面这个三段分法是本文
+为了讲清用途加的：
 
 - **部署**：给人用的。装好、起起来、确认活着。`init` / `run` / `health` / `config-info`
 - **调用**：给程序（尤其是 AI）用的。全部支持 `--json`，退出码分类。
@@ -21,7 +22,7 @@
 | 部署 | `run -w` | 顺带起 Web 管理端（登录信息打到控制台） | `--web-port`、`--web-host`、`--web-lan` | `ipclick run -w --web-lan --web-port 8080` |
 | 部署 | `health` | `grpc.health.v1` 探活。健康退 0，否则 1 | `--host`、`-p`、`-c`、`--service`、`--timeout`（5s） | `ipclick health -p 50051` |
 | 部署 | `config-info` | 给人看的一屏配置摘要 | `-c` | `ipclick config-info` |
-| 调用 | `status` | 服务端在不在 + 这台机器能干什么 | `--probe-nodes`、`-c`、`--host`、`-p`、`--token`、`--timeout`、`-J` | `ipclick status --probe-nodes -J` |
+| 调用 | `status` | 服务端在不在 + 这台机器能干什么 | `--probe-nodes`、`-c`、`--host`、`-p`、`--timeout`、`-J`（`--token` 存在但不生效：健康检查免鉴权，节点探测用 `[CLUSTER].secret` 派生令牌） | `ipclick status --probe-nodes -J` |
 | 调用 | `fetch URL` | 通过服务端发一次请求 | 见[下节](#fetch-的选项分四组) | `ipclick fetch https://example.com -J` |
 | 调用 | `trace list` | 列最近的请求记录 | `-n` 条数、`--offset`、`--status`、`--adapter`、`-k` URL 关键字、`--since` 小时、`-c`、`-p` | `ipclick trace list -n 50 --status error --since 24` |
 | 调用 | `trace stats` | 成功率、耗时、按天趋势、站点排行 | `--days`（7）、`--top`（10）、`-c`、`-p` | `ipclick trace stats --days 30 --top 20` |
@@ -51,9 +52,15 @@
 同一台机器起多个实例，用 `-p` 按端口命名：
 
 ```bash
-ipclick init -p 8001 && ipclick init -p 8002    # 产出 ipclick-8001.toml / ipclick-8002.toml
-ipclick run -p 8001                              # 自动读 ipclick-8001.toml
+ipclick init -p 8001                # 产出 ipclick-8001.toml，外加共用的 .env
+ipclick -e toml > ipclick-8002.toml # 第二个实例只要模板，改掉里面的 port
+ipclick run -p 8001                 # 自动读 ipclick-8001.toml
 ```
+
+**第二个实例不能再 `init` 一次。** `init` 的存在性检查把 `.env` 也算在内，
+第一次已经生成过它，所以第二条 `init` 会直接中止（加 `-f` 又会重写 `.env`，
+把随机出来的 Web 密码换掉）。要两份完整的机密就用 `-d` 换目录。
+`-p` 只改 `[SERVER].port`，`.env` 是共用的。
 
 多实例还要注意 `[TRACE].sqlite_path` 与 `[LOG].output` 的 `{port}` 占位符，
 见[配置体系](Configuration#同一目录起多个实例port-占位符)。
@@ -87,8 +94,12 @@ HEALTHCHECK CMD ipclick health || exit 1
 
 ## `fetch` 的选项分四组
 
-`fetch` 走的是和 SDK 完全相同的路径——SSRF 准入、按 host 限流、开了转发时的分发都在。
-它不是"CLI 版的 curl"，而是"命令行形态的 IPClick 客户端"。
+`fetch` 不是"CLI 版的 curl"，而是"命令行形态的 IPClick 客户端"：服务端侧的
+SSRF 准入、按 host 限流、以及 `forward = "on"` 的服务端转发都照常生效。
+
+有一处例外值得知道：它固定用单机客户端 `Downloader`，**不读 `[GENERAL].mode`**，
+所以集群的**客户端分发**模式（`mode = "cluster"` + `forward = "off"`）它用不上——
+要那个得走 SDK 的 `create_client()`。
 
 **连哪个服务端**
 
@@ -155,9 +166,13 @@ stdout，别的什么都不打。「部署」那四条不支持——它们是�
 |---|---|
 | `0` | 成功 |
 | `1` | 失败（`fetch` 拿到响应但状态码 >= 400，除非加了 `--ignore-status`） |
+| `2` | 用法错误：适配器名或 HTTP 方法拼错、`-H` / `--cookie` / `--param` 格式不对、`--json-body` 不是合法 JSON。Click 自己的 `UsageError` 也是这个码 |
 | `3` | 连不上服务端 |
 | `4` | 鉴权失败 |
 | `5` | 参数或配置被拒 |
+
+`2` 和 `5` 的分界：**2 是命令行本身写错了**（改命令），**5 是参数合法但被服务端或
+本地配置拒掉**（改配置或调用参数）。
 
 `node probe` 另有约定：任一节点不通时退 1。
 
@@ -170,8 +185,16 @@ stdout，别的什么都不打。「部署」那四条不支持——它们是�
 IPCLICK_AUTH_TOKEN            gRPC 鉴权令牌
 IPCLICK_WEB_USER              Web 管理端用户名
 IPCLICK_WEB_PASSWORD          Web 管理端密码
+IPCLICK_PROXY_AUTH_KEY        代理账号
+IPCLICK_PROXY_AUTH_PASSWORD   代理密码
 IPCLICK_CLUSTER_SECRET        集群共享密钥
 ```
+
+正好这六项，`ipclick -e env` 生成的模板与 `config-info` 审计的来源都是这一份清单。
+
+非机密的部署参数（`IPCLICK_HOST` / `PORT` / `MAX_WORKERS` / `MODE` / `LOG_LEVEL` /
+`CLUSTER_SELF_ID`）也能走环境变量，但刻意不预置在 `.env` 模板里——那份文件只放机密，
+混进普通配置项就会让人忘记它不该进版本库。
 
 ```bash
 IPCLICK_WEB_USER=ops IPCLICK_WEB_PASSWORD=... ipclick run -w

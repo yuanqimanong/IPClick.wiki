@@ -1,0 +1,1289 @@
+[
+ {
+  "doc": "API-Reference.md",
+  "location": "### 其它（第 134-139 行）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "with downloader() as d: ...   # 上下文管理器",
+  "reality": "`downloader` 是 `_LazyDownloader` 的**实例**，不是工厂函数，类里没有 `__call__`（src/ipclick/factory.py:104-172，`downloader: DownloadClient = _LazyDownloader()`，`__slots__ = ()`）。实测 `with downloader() as d: pass` 直接抛 `TypeError: '_LazyDownloader' object is not callable`。SDK-Usage.md:52 里的写法（`downloader.get(...)`，不加括号）才是对的。",
+  "suggestion": "改成 `with downloader as d: ...`（`_LazyDownloader` 有 `__enter__`/`__exit__`，factory.py:161-165），或者干脆删掉这一行，只保留 `downloader.get(url)` 的直接用法。"
+ },
+ {
+  "doc": "SDK-Usage.md",
+  "location": "## 错误处理 → 会抛异常的那段（第 197-202 行）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "d.get(\"file:///etc/passwd\")            # URLNotAllowedError：协议不在白名单",
+  "reality": "客户端根本不做 URL 策略检查。`DownloadTask.__post_init__` 只看前缀：`if not self.url.startswith((\"http://\", \"https://\")): raise ValidationError(\"URL must start with http:// or https://\")`（src/ipclick/dto/models.py:148-149）。实测抛的是 `ValidationError`，`isinstance(e, URLNotAllowedError)` 为 False。`URLNotAllowedError` 只在服务端 src/ipclick/utils/url_util.py:107 抛，唯一调用点是 src/ipclick/services/task_service.py:194。照文档写 `except URLNotAllowedError` 接不住这一条。",
+  "suggestion": "把这一行的异常改成 `ValidationError`（并注明：协议白名单是服务端的事，客户端只拦非 http/https 前缀）；真正想演示 `URLNotAllowedError` 的话，得说明它是服务端 `[SECURITY]` 策略的产物，且当前 SDK 侧收到的并不是它（见下一条）。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "## 异常 → 表格 `URLNotAllowedError` 行 + 表后那句加粗结论（第 206、217-218 行）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "`URLNotAllowedError` | URL 被 SSRF 策略拦下（`ValidationError` 的子类）…… **只有瞬时传输故障返回 `status_code == -1`，其余一律抛异常。**",
+  "reality": "服务端把 `URLNotAllowedError` 映射成 `PERMISSION_DENIED`（src/ipclick/services/errors.py:53），而客户端 `ClientBase._rpc_error` 只处理 UNAUTHENTICATED / INVALID_ARGUMENT / FAILED_PRECONDITION / RESOURCE_EXHAUSTED / UNAVAILABLE，其余一律落到 `return TransportError(...)`（src/ipclick/sdk.py:227-242）；`Downloader.request` 又 `except TransportError` 并 `return DownloadResponse.from_error(...)`（sdk.py:401-403），`from_error` 写死 `status_code=-1`（dto/models.py:352-362）。实测构造一个 PERMISSION_DENIED 的 RpcError，`_rpc_error` 返回的是 `TransportError`。也就是说被 SSRF 策略拦下的请求既不抛 `URLNotAllowedError`，也不抛任何异常，而是安静地返回 `status_code == -1`——正是这条分界线声称刻意避免的那种误导。",
+  "suggestion": "要么在 `_rpc_error` 里补 `PERMISSION_DENIED -> URLNotAllowedError` 的映射后文档才成立；要么先按现状改文档：注明 SSRF 拒绝目前也表现为 `status_code == -1`（`error` 里带「被 URL 策略拒绝」），并把「其余一律抛异常」限定为 UNAUTHENTICATED / INVALID_ARGUMENT / FAILED_PRECONDITION / RESOURCE_EXHAUSTED 这四类。"
+ },
+ {
+  "doc": "SDK-Usage.md",
+  "location": "## 浏览器渲染 → ### 在页面里执行 JS（第 282-290 行）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "script = \"\"\"\\ndocument.querySelector('#login').click();\\nawait new Promise(r => setTimeout(r, 1000));\\nreturn document.title;\\n\"\"\"",
+  "reality": "`normalize_js` 只在脚本以 `(\"function\", \"async\", \"(\", \"=>\")` 开头时原样透传；否则含 `return` 就包成**非 async** 箭头函数 `() => { ... }`（src/ipclick/adapters/base.py:41-53），再交给 `page.evaluate`（browser_adapter.py:257-259）。示例既不以这些前缀开头、又在函数体顶层用了 `await`，包完就是 `() => { ... await ... }` —— JS SyntaxError。`raise_if_script_error` 会把它转成 `ValidationError`（base.py:73-81），走到 INVALID_ARGUMENT。这段脚本照抄跑不起来。",
+  "suggestion": "把示例改成自带 async 前缀的形式，例如 `script = \"async () => { document.querySelector('#login').click(); await new Promise(r => setTimeout(r, 1000)); return document.title; }\"`；并补一句取舍：函数体写法（`return ...`）会被包成同步箭头函数，要用 `await` 必须自己写成 `async () => {...}` 或 `async function () {...}`。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "## 服务端 API → 自定义适配器（第 255-266 行）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "class MyAdapter(DownloaderAdapter):\\n    adapter_name = \"my_adapter\"\\n    def download(self, task, **kwargs): ...\\n…注册要在**服务端**进程里做，客户端只是传一个名字。",
+  "reality": "两处都错。(1) 抽象方法签名是 `download(self, url: str, *, method=\"GET\", headers=None, cookies=None, params=None, data=None, json=None, files=None, proxy=None, timeout=60, max_retries=3, retry_delay=2.0, verify=True, allow_redirects=True, stream=False, impersonate=None, automation_config=None, automation_script=None, allowed_status_codes=None, kwargs=None) -> Response`（src/ipclick/adapters/base.py:107-131），服务端的调用是 `adapter.download(request.url, **self._build_download_kwargs(request))`（services/task_service.py:315）——没有 `task` 这个参数。(2) 适配器在 wire 上是 protobuf 枚举 `AdapterType`（dto/proto/task.proto:53），服务端用 `_adapter_display_name(request.adapter)` 从枚举值反查名字（task_service.py:75-79、192），所以 `\"my_adapter\"` 这个名字客户端根本发不出去——`IPClickAdapter.from_str(\"my_adapter\")` 会抛「未知的适配器名称」（dto/models.py:46-53）。`register_adapter(MyAdapter)` 本身签名是对的（adapters/registry.py:113）。",
+  "suggestion": "把示例签名改成 `def download(self, url: str, **kwargs) -> Response:`（返回 `ipclick.dto.response.Response`），并把最后一句改成实话：适配器名走 protobuf 枚举，自定义适配器只能**顶替**已有枚举名（如 `adapter_name = \"niquests\"`）才能被客户端选中；要一个全新的名字必须先改 `.proto` 的 `AdapterType` 与 `IPClickAdapter`。"
+ },
+ {
+  "doc": "CLI.md",
+  "location": "## 部署那一组 → ### `init` 比 `-e` 重定向多做的事（第 53-56 行）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "ipclick init -p 8001 && ipclick init -p 8002    # 产出 ipclick-8001.toml / ipclick-8002.toml",
+  "reality": "`init` 的存在性检查把 `.env` 也算进去：`existing = [p for p in (toml_path, env_path) if p.exists()]`，非空且没有 `--force` 就 `raise click.Abort()`（src/ipclick/cli/main.py:80-88）。第一次 init 已经生成了 `.env`，所以第二条命令必然中止。实测：第一条 rc=0，第二条打印「已存在，跳过: .env / 要覆盖请加 --force」后 Aborted，rc=1，目录里只有 `ipclick-8001.toml`，`ipclick-8002.toml` 没生成。加 `-f` 又会连带重写 `.env`（重新随机 Web 密码）。",
+  "suggestion": "换成能真跑的写法，例如 `ipclick init -p 8001`（第一次连 .env 一起生成）+ `ipclick -e toml > ipclick-8002.toml` 再手改端口；或者说清这个坑：第二个实例请用 `-d` 换目录，或先备份 `.env` 再 `init -p 8002 -f`。顺带值得说明 `-p` 只改 `[SERVER].port`（main.py:91-97），`.env` 是共用的。"
+ },
+ {
+  "doc": "CLI.md",
+  "location": "## `--json` 契约与退出码 → 退出码表（第 154-160 行）",
+  "kind": "missing",
+  "severity": "high",
+  "claim": "| `0` | 成功 | `1` | 失败 | `3` | 连不上服务端 | `4` | 鉴权失败 | `5` | 参数或配置被拒 |",
+  "reality": "`Exit` 枚举里还有 `USAGE = 2`（src/ipclick/cli/output.py:13-21），而且 `fetch` 会真的返回它：适配器名拼错走 `fail(str(e), Exit.USAGE, ...)`（cli/agent.py:214-217），`-X` 方法非法、`-H`/`--cookie`/`--param` 格式不对、`--json-body` 不是合法 JSON 都走 `click.UsageError`（agent.py:210、97、228），Click 同样以 2 退出。实测 `ipclick fetch https://example.com -a curlcffi -J` 输出 `\"exit_code\": 2`，进程 rc=2。这一节明确是给程序 / AI 的机器契约，缺一档等于让调用方碰到最常见的手误时无从分类。",
+  "suggestion": "表里补一行 `| 2 | 用法错误（适配器名 / HTTP 方法 / 头部格式 / --json-body 不合法，Click 的 UsageError 也是这个码） |`，并说明 2 与 5 的分界：2 = 命令行本身写错，5 = 参数合法但被配置或校验拒掉（`Exit.REJECTED`）。"
+ },
+ {
+  "doc": "SDK-Usage.md",
+  "location": "## 流式下载 → ### 断点续传（第 330 行）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "`restarts > 0` 说明中途断过并成功续上。",
+  "reality": "含义正好相反。`restarts` 只在**没能续传、必须从头重下**时才自增：状态码不是 206 时（src/ipclick/resume.py:144-146）、`range_ok` 为假而已下了一部分时（resume.py:177-179）、以及响应体不完整又不支持 Range 时（resume.py:198-200）。真正「断过」的指标是 `attempts > 1`，也就是 `ResumeResult.resumed`（resume.py:41-44）。",
+  "suggestion": "改成：`attempts > 1` 说明中途断过；`restarts > 0` 说明**没能续上、从头重下过**（服务端没给 206 或不支持 Range），这时之前下的字节全白费。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "## 断点续传（第 222-228 行）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "result.resumed          # 是否从断点接着下的",
+  "reality": "`ResumeResult.resumed` 就是 `return self.attempts > 1`（src/ipclick/resume.py:41-44），只表示「传输尝试超过一次」。从头重下（`restarts` 自增，resume.py:144-146/177-179/198-200）时它同样为 True，所以它答不了「是不是从断点接着下的」。",
+  "suggestion": "改成 `result.resumed  # 传输尝试超过一次（断过；不代表一定是续传成功）`，并把 `result.attempts` / `result.restarts` / `result.status_code` / `result.path` / `result.headers` 一并列出——真正判断「续上了」是 `attempts > 1 and restarts == 0`。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "## gRPC 协议（第 288-297 行）",
+  "kind": "stale",
+  "severity": "medium",
+  "claim": "服务名 `TaskService`，四个方法：Send / SendBatch / SendStream / Ping",
+  "reality": "`service TaskService` 里有**五个** rpc：`Send`、`SendStream`、`SendBatch`、`Ping`、`Component`（src/ipclick/dto/proto/task.proto:232-249），stub 侧也是四个 + Component（dto/proto/task_pb2_grpc.py:41-56 只列了前四个客户端方法，但 proto 与服务端实现里 Component 是正式接口）。`Component` 是 0.5 加的远程组件管理（装 / 卸 / 下浏览器本体 / 查状态），默认关，靠 `[CLUSTER].allow_remote_install` 开（configs/default_config.toml:94）。",
+  "suggestion": "把「四个方法」改成「五个方法」，表里补 `Component | 远程管理这台节点上的可选组件（默认关，需被操作方显式打开 [CLUSTER].allow_remote_install；关着时返回 PERMISSION_DENIED）`。这条正好符合本页「讲清取舍」的风格。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "### 异步（第 129 行）",
+  "kind": "stale",
+  "severity": "medium",
+  "claim": "接口与同步版一一对应。**服务端仍是同步的**，异步只在客户端这一侧。",
+  "reality": "服务端已经有异步实现：`[SERVER].async_mode = true` 时走 grpc.aio 协程模式（src/ipclick/server.py:240、370，src/ipclick/async_server.py:135，configs/default_config.toml:190-203）。默认关（实验性），但「服务端仍是同步的」已经不是事实。",
+  "suggestion": "改成「服务端**默认**是同步的（一请求一线程）；`[SERVER].async_mode = true` 可切到 grpc.aio 协程模式，实验性、默认关，原因见配置注释。客户端异步与服务端并发模型是两件独立的事」。"
+ },
+ {
+  "doc": "CLI.md",
+  "location": "开头分组说明（第 3-9 行）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "按**阶段**分三组——这也是 `ipclick --help` 里的分法",
+  "reality": "根命令是朴素的 `@click.group(invoke_without_command=True)`（src/ipclick/cli/main.py:46），没有自定义 group class 或 help 分组。实跑 `python -m ipclick --help`，Commands 一栏是按字母排的平铺列表：component / config / config-info / fetch / health / init / node / run / skill / status / trace。没有任何「部署 / 调用 / 接入」的分组。（「11 个顶层命令、共 19 条」这两个数字是对的：6 个叶子命令 + trace 2 + node 2 + component 4 + config 2 + skill 3 = 19。）",
+  "suggestion": "删掉「这也是 `ipclick --help` 里的分法」，改成「`--help` 只按字母平铺列出，下面这个三段分法是本文为了讲清用途加的」。或者反过来给 group 加上 help 分组，让文档成立。"
+ },
+ {
+  "doc": "SDK-Usage.md",
+  "location": "## 指定适配器 → ### 指纹伪装（第 227 行）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "不传就用配置里的默认值。",
+  "reality": "配置里没有 impersonate 这一项——`grep impersonate src/ipclick/configs/default_config.toml` 无匹配。默认值在两处硬编码：客户端 `DownloadTask.__post_init__` 里 `if self.adapter == IPClickAdapter.CURL_CFFI and not self.impersonate: self.impersonate = \"chrome\"`（src/ipclick/dto/models.py:179-180），服务端 curl_cffi 适配器再兜一层 `impersonate or DEFAULT_CHROME`（adapters/curl_cffi_adapter.py:39、80）。改配置文件是改不动它的。",
+  "suggestion": "改成「不传时客户端会自动填 `\"chrome\"`（curl_cffi 适配器再解析成它当前的 `DEFAULT_CHROME`），没有对应的配置项可调；要点名版本只能按请求传 `impersonate=`」。"
+ },
+ {
+  "doc": "CLI.md",
+  "location": "## 全部命令 → `status` 那一行（第 24 行）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "| 调用 | `status` | 服务端在不在 + 这台机器能干什么 | `--probe-nodes`、`-c`、`--host`、`-p`、`--token`、`--timeout`、`-J` |",
+  "reality": "`--token` 是 `server_options` 装饰器带进来的（src/ipclick/cli/agent.py:35-40），但 `status` 函数体第一件事就是把它丢掉：`_ = token`（agent.py:353）。健康检查本身免鉴权（`check_health`，agent.py:372），`--probe-nodes` 用的是集群共享密钥派生的令牌（`cluster_secret(...)`，agent.py:649-654），两条路径都不看 `--token`。给它传值不会报错，也不会有任何效果。",
+  "suggestion": "从 `status` 的关键选项里去掉 `--token`，或者标注「选项存在但当前不生效：健康检查免鉴权，节点探测用 `[CLUSTER].secret` 派生令牌」——后者更符合本文风格。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "## 命令行（第 268-286 行）",
+  "kind": "stale",
+  "severity": "medium",
+  "claim": "ipclick init … / ipclick run … / ipclick health … / ipclick config-info … （表里只有 init / run / health / config-info 四条）",
+  "reality": "顶层实际有 11 条命令：除了这四条，还有 `fetch`、`status`、`trace`（list/stats）、`node`（list/probe）、`component`（list/install/uninstall/browser）、`config`（show/get）、`skill`（show/install/path）——见 src/ipclick/cli/main.py:337-343 的 add_command，以及 `python -m ipclick --help` 的实际输出。另外 `run` 的选项还漏了 `--web-host` 与 `--web-lan`（main.py:143-153），`health` 漏了 `-c/--config`（main.py:212）。",
+  "suggestion": "这一节要么补全（至少把「调用」那六条和 `skill` 列进去，并补 `--web-host`/`--web-lan`/`health -c`），要么改成一句「命令行只在这里给个入口，完整清单见[命令行](CLI)」，避免读者以为 CLI 就这四条。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "## 数据模型 → ### 枚举（第 186 行）",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "HttpMethod.GET / POST / PUT / PATCH / DELETE / HEAD / OPTIONS",
+  "reality": "`HttpMethod` 还有 `TRACE = task_pb2.TRACE`（src/ipclick/dto/models.py:66），而且是活的：CLI `fetch -X` 用 `HttpMethod[method.strip().upper()]` 解析并在报错里列出全部成员（cli/agent.py:208-210），所以 `-X TRACE` 是合法输入。（同一处 `IPClickAdapter` 省掉 HTTPX / REQUESTS / UC 是对的——那三个在 proto 里标了 deprecated 或已从注册表移除。）",
+  "suggestion": "补上 `TRACE`，或注明「另有 `TRACE`，协议支持但极少用」。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "### `Downloader`（第 19-25 行）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "tls: TLSSettings | None = None,",
+  "reality": "`TLSSettings` 不在 `ipclick.__all__` 里（src/ipclick/__init__.py:41-66），必须 `from ipclick.tls import TLSSettings`（src/ipclick/tls.py，sdk.py:29 就是这么导的）。本页顶部的导入示例只给了 `Downloader, create_client, get_downloader, downloader`，读者按签名照写会 NameError。",
+  "suggestion": "在签名下面补一行导入路径：`from ipclick.tls import TLSSettings`，并顺带说明大多数场景不用手搓它——`TLSSettings.from_config(section(config, \"SECURITY\"))` 已经在客户端里自动做了（sdk.py:198）。"
+ },
+ {
+  "doc": "CLI.md",
+  "location": "## 环境变量（第 168-174 行）",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "机密只从 `.env` 或环境走，不进 `ipclick.toml`：IPCLICK_AUTH_TOKEN / IPCLICK_WEB_USER / IPCLICK_WEB_PASSWORD / IPCLICK_CLUSTER_SECRET",
+  "reality": "`SECRETS` 一共六项，漏了 `IPCLICK_PROXY_AUTH_KEY`（[PROXY].auth_key）和 `IPCLICK_PROXY_AUTH_PASSWORD`（[PROXY].auth_password）——src/ipclick/secrets.py:41-42。这两项也是 `ipclick -e env` 模板会生成、`config-info` 会审计来源的机密（secrets.py:149-172、cli/main.py:263-267），SDK-Usage.md:248 也在推荐用它们。",
+  "suggestion": "把这两个补进列表；顺带可以提一句非机密的部署参数（IPCLICK_HOST / PORT / MAX_WORKERS / MODE / LOG_LEVEL / CLUSTER_SELF_ID，config_loader/loader.py:17-24）也走环境变量，但刻意不预置在 `.env` 模板里。"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "### `request()` —— 完整参数（第 82 行）",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "allowed_status_codes: list[int] | None = None,",
+  "reality": "签名默认值是对的，但实际生效的默认不是「空」：`DownloadTask.__post_init__` 里 `if not self.allowed_status_codes: self.allowed_status_codes = [200, 404]`（src/ipclick/dto/models.py:182-183），proto 注释也写「重试白名单，如 [200, 404]」（dto/proto/task.proto:81）。也就是说不传时 404 默认被当成「不必重试的正常结果」。",
+  "suggestion": "在几处「值得单说的」里加一条：`allowed_status_codes` 不传时会被填成 `[200, 404]`——它是**重试白名单**而不是成功判定，`404` 默认不触发适配器内部重试（`resp.ok` 仍然是 False）。"
+ },
+ {
+  "doc": "CLI.md",
+  "location": "## `fetch` 的选项分四组（第 90 行）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "`fetch` 走的是和 SDK 完全相同的路径——SSRF 准入、按 host 限流、开了转发时的分发都在。",
+  "reality": "`fetch` 永远直接构造 `Downloader(config_path=..., host=..., port=..., token=...)`（src/ipclick/cli/agent.py:233-238），不走 `create_client()`，所以 `[GENERAL].mode = \"cluster\"` + `forward = \"off\"`（客户端分发）那条路它完全不走——那需要 `ClusterDownloader`（factory.py:57-64）。服务端转发（`forward = \"on\"`）当然还在，因为那是收到请求的节点自己做的事。",
+  "suggestion": "精确一点：「`fetch` 用的是单机客户端 `Downloader`，服务端侧的 SSRF 准入、按 host 限流、`forward = \"on\"` 的转发都照常生效；但它不读 `[GENERAL].mode`，所以集群的**客户端分发**模式用不上——要那个得用 SDK 的 `create_client()`。」"
+ },
+ {
+  "doc": "API-Reference.md",
+  "location": "## 命令行 → 表格 `run` 那一行（第 284 行）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "`--web-port` 覆盖 `[WEB].port`（0.4，同目录起多实例时必须岔开）",
+  "reality": "括号里的「0.4」孤零零一个版本号，读不出是「0.4 起支持」还是「0.4 的默认端口」。配置注释里的说法是：`[WEB].port` 0.5.0 起默认 9527，0.4 是 9530（configs/default_config.toml:441-443，ports.py:11-12 的 LEGACY_WEB_PORT = 9530）。选项本身的行为（覆盖 `[WEB].port`、多实例必须岔开）与 cli/main.py:137-142 一致。",
+  "suggestion": "改成「`--web-port` 覆盖 `[WEB].port`（默认 9527，0.4 是 9530）；同目录起多实例时必须岔开，否则第二个起不来」。"
+ },
+ {
+  "doc": "Installation.md",
+  "location": "## 从源码安装（第 120 行）",
+  "kind": "contradiction",
+  "severity": "high",
+  "claim": "uv sync --all-extras --all-groups      # 推荐，用 uv",
+  "reality": "这条命令必定失败。pyproject.toml:66-69 声明了两组互斥 extra：`[{extra=\"camoufox\"},{extra=\"playwright\"}]` 和 `[{extra=\"linux\"},{extra=\"playwright\"}]`，uv 遇到 --all-extras 会同时点亮互斥 extra 而直接报错。docker/Dockerfile:43-44 明确写着「刻意不用 --all-extras：…--all-extras 会同时点亮两者而直接失败」，Development.md:19 也写「**不能用 `--all-extras`。**」。本页自己在第 49-50 行同样写了「代价是 **`--all-extras` 用不了**」——同一页前后自相矛盾。",
+  "suggestion": "把源码安装的推荐命令改成 Development.md 里那条可用的：`uv sync --all-groups`，要可选适配器再逐个列出 `--extra niquests --extra camoufox --extra patchright --extra drissionpage`；并在这里回指第 49-50 行的互斥说明。"
+ },
+ {
+  "doc": "Quick-Start.md",
+  "location": "## 2. 起服务端（第 33-40 行的启动日志示例）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "IPClick server started on 127.0.0.1:9528 with 100 workers（及紧接的「**这两条告警是有意的**：明文 + 无鉴权的服务端如果监听在非回环地址…」）",
+  "reality": "默认根本不是 127.0.0.1，而是监听全部网卡：src/ipclick/server_settings.py:19 `DEFAULT_HOST = \"[::]\"`，src/ipclick/configs/default_config.toml:147 `host = \"[::]\"`（`ipclick init` 生成的就是这份模板，src/ipclick/cli/main.py:90+98）。listen_addr 拼成 `[::]:9528`（server_settings.py:85-88），src/ipclick/server.py:319 打的就是这个地址。而且因为默认地址不是回环，src/ipclick/tls.py:111-121 的 warn_if_insecure 会**再多打第三条告警**「服务端监听 [::] 但未启用 TLS，链路为明文——鉴权令牌会被同网段嗅探到」（src/ipclick/server.py:349 调用）。文档把「监听非回环」写成了假设情形，实际就是默认值，且实际是三条告警不是两条。",
+  "suggestion": "示例日志改成 `IPClick server started on [::]:9528 with 100 workers`，补上第三条 TLS 告警，并把结论改成「默认就监听全部网卡，所以这几条告警在默认部署下都会出现；要只对本机开放请显式设 [SERVER].host = \"127.0.0.1\"」。（Troubleshooting.md 的「启动就打两条告警」同源，需一并修。）"
+ },
+ {
+  "doc": "Installation.md",
+  "location": "### 各组合的实际体积（第 61-67 行的表格）",
+  "kind": "stale",
+  "severity": "medium",
+  "claim": "`+ [niquests]` → 22；`+ [win]`（DrissionPage）→ 20；`+ [linux]`（camoufox + patchright）→ 33",
+  "reality": "按仓库 uv.lock 解析（Linux / CPython 3.13，含 ipclick 本体）实际是：[niquests] 24、[win] 33、[linux] ≈50。证据：uv.lock:1301 niquests 3.21.0 依赖 charset-normalizer / urllib3-future / wassima，uv.lock:2227 urllib3-future 又拉 h11 / jh2 / qh3（共 +7）；uv.lock:471-483 drissionpage 4.1.1.4 依赖 click/cssselect/drissionget/drissionrecord/lxml/psutil/requests/tldextract/websocket-client，再经 drissionrecord→openpyxl→et-xmlfile、tldextract→filelock/requests-file，共 +16；uv.lock:88 camoufox 0.5.4 加 patchright 共 +33。表中另两行（`pip install ipclick` 17、`+ [niquests,playwright]` 27）经同样方法核对是对的，说明是部分行随上游依赖变化过时（尤其 DrissionPage 4.1.1 拆出了 drissionget / drissionrecord 子包）。",
+  "suggestion": "按当前 uv.lock 重算这三行（24 / 33 / 50），或改成量级表述（「+10 以内 / +15 左右 / +30 以上」）以免上游一改就过时；顺带说明数字取自 uv.lock 的 Linux 解析。"
+ },
+ {
+  "doc": "Installation.md",
+  "location": "### 复用系统已装的浏览器（第 112-113 行）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "设了 `executable_path` 之后，安装状态检测以它为准。camoufox 例外——它必须用自己那份打过补丁的 Firefox，指别的没有意义。",
+  "reality": "代码里 camoufox 并不例外，两处都吃 executable_path：src/ipclick/adapters/browser_engines.py:161-165 的 `_probe_browser()` 第一件事就是 `if resolved.executable_path:` 直接按该文件是否存在返回，**在按引擎分支（:166 `if engine == \"camoufox\"`）之前**；启动时 browser_engines.py:385 `options[\"executable_path\"] = settings.executable_path or _camoufox_executable()`，配了就用配的，不会回落到打过补丁的 Firefox，也不报错。所以「指别的没有意义」这个坑没被拦住，反而会静默生效。",
+  "suggestion": "改成：camoufox 也会照用 `[BROWSER].executable_path`（检测与启动都以它为准），但指向普通 Firefox 会丢掉全部反检测补丁，属于配置陷阱——engine = \"camoufox\" 时请把 executable_path 留空。"
+ },
+ {
+  "doc": "Quick-Start.md",
+  "location": "## 2. 起服务端 → 「带 `-w` 时还会打出 Web 管理端地址与登录信息」（第 42-55 行）",
+  "kind": "contradiction",
+  "severity": "medium",
+  "claim": "密码:   N8mSKkdPbpiGzB128At3 / ⚠️ 该密码为本次启动随机生成，重启后失效。",
+  "reality": "照本页第 1 步先跑过 `ipclick init` 的话，这个示例输出看不到。init 已把随机密码预填进 .env：src/ipclick/cli/main.py:101-102 `env_text = example_env().replace(\"IPCLICK_WEB_PASSWORD=\", f\"IPCLICK_WEB_PASSWORD={password}\")`；.env 在 load_config 时自动加载（src/ipclick/config_loader/loader.py:53 `load_dotenv()`）；于是 src/ipclick/web/auth.py:46-49 解析出 `generated=False`，announce() 走 else 分支只打「密码:   （取自环境变量或配置文件，此处不再打印）」（src/ipclick/web/auth.py:175-188），既无明文密码也无「重启后失效」那一行。",
+  "suggestion": "把示例分成两种情形：跑过 `init`（密码在 .env 里，控制台只提示来源）与没跑过 `init` / 清空了密码（随机生成并打印、重启失效）；或直接换成 init 之后真实会看到的那一版。"
+ },
+ {
+  "doc": "Quick-Start.md",
+  "location": "## 1. 生成配置（第 13-14 行）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "**绝不能进版本库**（`init` 会自动追加到 `.gitignore`）。",
+  "reality": "只有当 .gitignore **已存在**时才会追加：src/ipclick/cli/main.py:110-118 —— `if gitignore.exists():` 才读行并 append `.env`；`else:` 分支只往 stderr 打一句「提示：本目录没有 .gitignore —— 请务必确保 .env 不会被提交」，**不会创建 .gitignore**。在干净新目录里照文档理解会以为 .env 已被忽略。",
+  "suggestion": "改成「若当前目录已有 .gitignore，`init` 会把 `.env` 追加进去；没有 .gitignore 时只会打一句提醒，不会替你创建——这种情况请自己加。」"
+ },
+ {
+  "doc": "Installation.md",
+  "location": "### 版本区间（第 45-47 行）",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "这一点在 `pyproject.toml` 的 `[tool.uv].conflicts` 里显式声明了出来，uv 会为两者**各解一份依赖**",
+  "reality": "pyproject.toml:66-69 声明的是**两组**互斥，不止 camoufox/playwright：`[{extra=\"camoufox\"},{extra=\"playwright\"}]` 与 `[{extra=\"linux\"},{extra=\"playwright\"}]`。因为 `[linux]` 聚合了 camoufox（pyproject.toml:47 `linux = [\"ipclick[camoufox,patchright]\"]`），`ipclick[linux,playwright]` 同样解不出来，文档没提。",
+  "suggestion": "补一句：`[linux]` 因为含 camoufox，同样与 `[playwright]` 互斥（pyproject 里第二组 conflicts），别同时点亮。"
+ },
+ {
+  "doc": "Installation.md",
+  "location": "## 验证装好了（第 171-172 行的引用块）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "「装没装」是每次现查的（走 `importlib.util.find_spec`，不执行模块代码）。",
+  "reality": "探测结果是**带进程内缓存**的，不是每次现查：src/ipclick/utils/module_probe.py:16-26 `installed()` 命中 `_installed_cache` 就直接返回，只有 `invalidate()`（module_probe.py:49-55，由 src/ipclick/adapters/registry.py:44 `refresh()` / Web 端「刷新状态」触发）才会清掉。文档紧接的下一句（点「刷新状态」就能看到）描述的行为是对的，只是「每次现查」与缓存不符。",
+  "suggestion": "改成「查询时用 `importlib.util.find_spec` 探测、不执行模块代码，结果缓存在进程内直到显式刷新——所以在终端装完/卸完，点一下 Web 端「刷新状态」就能看到，不用重启进程」。"
+ },
+ {
+  "doc": "Installation.md",
+  "location": "### 为什么没有 `[all]`（第 56 行）",
+  "kind": "stale",
+  "severity": "low",
+  "claim": "四个浏览器内核全装是 70+ 个包和上 G 的浏览器本体",
+  "reality": "按 uv.lock 解析（Linux / CPython 3.13），base + camoufox + patchright + playwright + drissionpage 共 61 个包（再加 niquests 才 67）。「70+」偏高。",
+  "suggestion": "改成「60 多个包」，或去掉具体数字只说「包数翻三倍还多」，避免随上游依赖漂移。"
+ },
+ {
+  "doc": "Installation.md",
+  "location": "## 系统要求 → 内存（第 136-137 行）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "开浏览器渲染每个引擎实例约 **600 MB**",
+  "reality": "这个统一数字与本页链接的 Performance.md#容量规划 不一致：那张表里 600 MB 是 Chromium 系（playwright / patchright / DrissionPage）的数字，camoufox 标的是「更高（Firefox + 一整套扩展）」。而 camoufox 恰恰是 Linux/macOS 的默认引擎（src/ipclick/adapters/browser_engines.py:102-104 `default_engine()`），代码里也把它算得更重：src/ipclick/adapters/browser_settings.py:127-133 `ENGINE_PAGE_BUDGET_MB = {\"camoufox\": 400, \"playwright\": 250, \"patchright\": 250, \"drissionpage\": 250}`。",
+  "suggestion": "写成「Chromium 系约 600 MB/实例，camoufox 更高」，与 Performance 页对齐；或只留链接不复述数字。"
+ },
+ {
+  "doc": "Home.md",
+  "location": "## 三分钟跑起来（第 24 行）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "控制台会打出 Web 管理端地址与登录信息。",
+  "reality": "紧邻上一行的 `ipclick init` 已把随机密码写进 .env（src/ipclick/cli/main.py:101-102），.env 会被自动加载（src/ipclick/config_loader/loader.py:53），因此 `run -w` 的横幅只打地址与用户名，密码那行是「（取自环境变量或配置文件，此处不再打印）」（src/ipclick/web/auth.py:46-49、175-188）。读者按「登录信息」预期看到密码会找不到。",
+  "suggestion": "改成「控制台会打出 Web 管理端地址与用户名；密码就是 `init` 写进 `.env` 的那个（没配密码时才会随机生成并打印）」。"
+ },
+ {
+  "doc": "Quick-Start.md",
+  "location": "## 1. 生成配置（第 13 行）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "**`.env`** —— 机密。600 权限",
+  "reality": "600 只在 POSIX 上成立。src/ipclick/cli/main.py:104-107：`if os.name == \"posix\" and env_path.exists(): env_path.chmod(0o600)`，随后的 `os.open(..., 0o600)` 在 Windows 上基本只影响只读位，不产生 Unix 权限位。而同一套文档（Installation.md:138-140）明确宣称支持 Windows。",
+  "suggestion": "加一句限定：「POSIX 上会设成 600；Windows 上文件权限由 NTFS ACL 决定，`init` 不做额外收紧，请自行确认目录权限。」"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "## `[SERVER]` — max_workers 三重含义第 3 条",
+  "kind": "stale",
+  "severity": "high",
+  "claim": "gRPC 的 `maximum_concurrent_rpcs` 设为它的两倍，超出的请求排队而不是无限堆积",
+  "reality": "是 8 倍不是 2 倍。src/ipclick/server_settings.py:22 `RPCS_PER_WORKER = 8`，:70-72 `concurrent_rpcs` 返回 `self.max_concurrent_rpcs or self.max_workers * RPCS_PER_WORKER`；src/ipclick/server.py:299 `maximum_concurrent_rpcs=self.settings.concurrent_rpcs`。更糟的是 ×2 恰好是 0.5.0 之前的旧行为，src/ipclick/configs/default_config.toml:175-182 专门写了它导致 500 并发成功率掉到 68.7% 才被改掉——文档留在了被修掉的那一版上。",
+  "suggestion": "改成「gRPC 的 `maximum_concurrent_rpcs` 默认取它的 8 倍（`[SERVER].max_concurrent_rpcs = 0` 时），也可以显式写一个值」，并顺手提一句 0.5.0 之前是 ×2、症状是 RST_STREAM(REFUSED_STREAM)。Performance.md:11 有同一句错话，一起改。"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "## `[SERVER]` 的 toml 示例块",
+  "kind": "missing",
+  "severity": "high",
+  "claim": "[SERVER]\\nhost = \"[::]\"\\nport = 9528\\nmax_workers = 100    # gRPC 线程池大小",
+  "reality": "`[SERVER]` 实际有 8 个键，示例块漏了 5 个，且全 wiki 都没有别处写：`processes`（多进程，default_config.toml:155-173，实测 4 进程 313→663 QPS，仅 Unix 可用，Windows 降级见 src/ipclick/server_settings.py:127-136）、`max_concurrent_rpcs`（:114）、`max_concurrent_streams`（:115）、`async_mode`（:118）、`compression`（:117）。其中 `max_concurrent_rpcs` 是 src/ipclick/sdk.py:52-57 在 UNAVAILABLE 报错里点名让用户去调的那一项——报错指向一个文档里根本不存在的配置键。",
+  "suggestion": "把这 5 项补进示例块，`processes` 单独一小节（GIL 才是吞吐天花板、仅 Unix、Web 端只在 0 号进程起、内存按进程线性增长）。至少要让 `max_concurrent_rpcs` 在文档里可搜到。"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "## `[SERVER]` — max_workers 三重含义第 2 条",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "`SendBatch` 的并发度上限（批量不会再开一个自己的池，否则总并发变成 `max_workers × 批量数`，把下游打爆）",
+  "reality": "批量确实开了自己的池。src/ipclick/services/task_service.py:489-499 `_batch_pool()` 惰性创建 `ThreadPoolExecutor(max_workers=self._batch_concurrency, thread_name_prefix=\"ipclick-batch\")`，:110 `_batch_concurrency = ServerSettings.from_config(...).max_workers`。真正的机制是「批量池按 max_workers 封顶」而不是「不开池」。",
+  "suggestion": "改成「`SendBatch` 有自己的线程池，但容量同样取 `max_workers`（`ipclick-batch` 线程），所以总并发不会变成 max_workers × 批量数」。Performance.md:8-9 同一句，一起改。"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "## 优先级（高 → 低）第 4 条",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "**配置文件** —— `-c` 指定的，或当前目录的 `ipclick.toml` / `.ipclick.toml`",
+  "reality": "漏了按端口命名的两个候选，而它们正是本页「同一目录起多个实例」那一节要用的东西。src/ipclick/config_loader/loader.py:42-47 `candidate_names(port)` 先找 `ipclick-<port>.toml`、`.ipclick-<port>.toml`，再退回 `ipclick.toml` / `.ipclick.toml`；src/ipclick/server.py:64 `load_config(config_path, port)` 就是带端口调的；src/ipclick/cli/main.py:70-80 `ipclick init --port 9530` 生成的文件名正是 `ipclick-9530.toml`。",
+  "suggestion": "第 4 条补成「`-c` 指定的，或当前目录的 `ipclick-<端口>.toml` / `.ipclick-<端口>.toml` / `ipclick.toml` / `.ipclick.toml`（前两个只在 `--port` 给了值时参与）」，并在「同一目录起多个实例」一节里指出：除了 `{port}` 占位符，还可以直接用 `ipclick init --port` 各起一份配置文件。"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "## `[SERVER]` 末尾的引用块",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "端口撞了会**直接起不来**（IPClick 显式关掉了 `SO_REUSEPORT`）",
+  "reality": "只有单进程模式关掉了它。src/ipclick/server.py:495 单进程 `build(enable_web=web, reuseport=False)`，但 :492 多进程 `build(..., reuseport=True)`；src/ipclick/rpc/options.py:60 `(\"grpc.so_reuseport\", 1 if reuseport else 0)`。`processes > 1` 时 SO_REUSEPORT 是开着的，端口冲突改由 src/ipclick/multiprocess.py:32-49 `probe_port()` 在 fork 前用一个不带 SO_REUSEPORT 的普通 socket 独占试绑来兜住。",
+  "suggestion": "改成「单进程下 IPClick 显式关掉 `SO_REUSEPORT`；多进程（`processes > 1`）必须开它来共享端口，此时改由 fork 前的一次独占试绑保证端口冲突照样起不来」。结论（撞了就起不来）不变，机制要分开写。"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "## `[MONITOR]` 与 `[LOG]` 的 toml 块",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "level = \"info\"        # debug / info / warning / error",
+  "reality": "实际收 7 个级别加 3 个别名：src/ipclick/utils/log_util.py:140 `_LEVEL_ALIASES = {\"WARN\": \"WARNING\", \"FATAL\": \"CRITICAL\", \"ERR\": \"ERROR\", \"TRACE\": \"TRACE\"}`，default_config.toml:498-499 写的是 trace/debug/info/success/warning/error/critical。文档这 4 个和 Web 配置页的下拉框（src/ipclick/web/editable.py:179 choices）一致，但配置文件里能填的更多。",
+  "suggestion": "注释改成 `trace / debug / info / success / warning / error / critical`，加一句「warn / fatal / err 也收，会自动换成 loguru 认的那个；Web 配置页的下拉框只给常用四档」。"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "## `[MONITOR]` 与 `[LOG]` — 「`[LOG].format` 的坑」",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "所以 IPClick 会识别出这种写法、告警并忽略，而不是照用",
+  "reality": "这条对，但还有第二条同样会被静默降级的规则没写：src/ipclick/utils/log_util.py:134-136，format 里没有 `{message}` 时也告警并回退内置格式（`\"[LOG].format 里没有 {message}，日志正文会丢失。已忽略该配置\"`）。",
+  "suggestion": "补一句「另外，format 里必须含 `{message}`，否则同样告警并回退内置格式——少了它日志正文会整条丢掉」。"
+ },
+ {
+  "doc": "Configuration.md",
+  "location": "### `[LOG].output` 的三种写法",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "output = \"stdout\"           # 只打控制台（默认）；\"stderr\" 同理",
+  "reality": "这两个值实际不作区分，都写 stderr。src/ipclick/utils/log_util.py:298 `log_file=None if output in (\"stdout\", \"stderr\", \"\")`，:220-226 控制台 handler 固定 `logger.add(sys.stderr, ...)`。填 \"stdout\" 的人如果 `ipclick run > app.log` 会发现文件是空的。",
+  "suggestion": "改成「`\"stdout\"` / `\"stderr\"` / 留空都等于「只打控制台」，实际统一写 stderr（这样日志不会污染 `--json` 之类的 stdout 契约）——想重定向请用 `2>`」。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## 自定义适配器 的代码示例",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "class MyAdapter(DownloaderAdapter):\\n    adapter_name = \"my_adapter\"\\n\\n    def download(self, task, **kwargs): ...",
+  "reality": "第一个位置参数是 URL 字符串，不是 task 对象。src/ipclick/adapters/base.py:107-131 抽象签名是 `download(self, url: str, *, method=..., headers=..., ...) -> Response`；src/ipclick/services/task_service.py:315 的调用是 `adapter.download(request.url, **self._build_download_kwargs(request))`。本项目里 `task` 是一个真实存在的、完全不同的概念（src/ipclick/dto/models.py:118 `DownloadTask`），照这个例子写 `task.url` 必然 AttributeError。示例也没有返回 `Response`，而 retry 装饰器（src/ipclick/adapters/retry.py:132-137 `stamp()`）会直接对返回值取 `.elapsed_ms`。",
+  "suggestion": "把参数名改成 `url`，签名写成 `def download(self, url: str, **kwargs) -> Response:`，并让示例体返回一个 `Response`（`from ipclick.dto.response import Response`）。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## 自定义适配器 注册后那一段",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "注册后 `adapter=\"my_adapter\"` 就能用了。注意这是**服务端**行为——注册要在服务端进程里做，客户端只是传一个名字。",
+  "reality": "客户端传不了这个名字。src/ipclick/dto/proto/task.proto:13-31 `adapter` 字段是封闭枚举 `AdapterType`，没有字符串逃生口；src/ipclick/dto/models.py:230-231 `to_protobuf()` 走 `IPClickAdapter.from_str(self.adapter)`，src/ipclick/dto/models.py:46-53 对未知名字直接 `raise ValueError(f\"未知的适配器名称: {name!r}，可选值: ...\")`。Web「试一试」也走同一条（src/ipclick/web/pages/sandbox.py:222-225）。所以自定义适配器只能在服务端进程内直接调用，走不了 gRPC。",
+  "suggestion": "明确写清边界：`register_adapter()` 只影响服务端进程内的注册表，gRPC 的 adapter 字段是封闭枚举，自定义名字**无法**通过 SDK / Web 端请求到；要让客户端能选，得改 `task.proto` 的枚举并重新生成。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "### `allowed_status_codes`",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "告诉适配器哪些状态码算\"正常结束\"。默认下 429/5xx 会触发重试；如果你就是要探测 404，把它列进来可以省掉三次无谓重试。",
+  "reality": "三处不对。(1) 默认不是空：src/ipclick/dto/models.py:182-183 `if not self.allowed_status_codes: self.allowed_status_codes = [200, 404]`，所以示例里的 `[200, 404]` 就是默认值，是个空操作。(2) 404 本来就不会重试：src/ipclick/adapters/settings.py:10 `DEFAULT_RETRY_STATUS_CODES = frozenset({429,500,502,503,504})`，src/ipclick/adapters/retry.py:104-108 `retries_status()` 只对 `status in retry_codes` 返回 True——404 从来没被重试过，省不下任何一次。(3) 它不影响「算不算正常结束」：src/ipclick/dto/models.py:371-373 与 src/ipclick/dto/response.py:65-73 的 `ok` / `is_success` 仍然严格只认 2xx。",
+  "suggestion": "改成：这一项只做一件事——把列进来的状态码从重试名单里摘掉；只对本来会重试的码（默认 429/500/502/503/504）有意义，比如 `allowed_status_codes=[200, 503]`。同时写明默认值是 `[200, 404]`，以及它**不会**让 `resp.ok` 变 True。Recipes.md「把 4xx 当成正常结果」一节有同样两句错话，一起改。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## 常见报错 表格第 5 行",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "| `本节点没有开启服务端转发…无法指定目标节点` | Web 端点名了目标节点，但本进程 `forward = \"off\"` |",
+  "reality": "全仓库没有这条报错（grep `无法指定` / `没有开启服务端转发` 只命中 src/ipclick/server.py:205 的一句无关文本），而且行为反了：`forward = \"off\"` 时 Web「试一试」照样能点名节点。src/ipclick/web/pages/sandbox.py:202-218 `_send_to_node()` 在没有 `send_to_node` 时走 `_direct_send()` → `ctx.call_node()` 直连目标节点；src/ipclick/web/templates/sandbox.py:263-274 对这种情况的提示正是「本机未开服务端转发，选中某一台时由本页**直连**它发一次请求（用集群内部令牌）」。",
+  "suggestion": "删掉这一行，或改写成事实：`forward = \"off\"` 时选目标节点不会报错，页面会用集群内部令牌直连那台机器执行一次；点名失败时看到的是 `转发到节点 X 失败 —— UNAVAILABLE/UNAUTHENTICATED …`（src/ipclick/web/pages/sandbox.py:57-75）。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## 装没装：现查，不用重启",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "\"这台机器上哪些适配器能用\"是**每次现查**的，走 `importlib.util.find_spec()`——不执行模块代码，纯文件系统级探测。",
+  "reality": "探测结果是缓存的，不是每次现查。src/ipclick/utils/module_probe.py:11-26 `installed()` 把结果存进 `_installed_cache` 并直接复用，只有 :50-55 `invalidate()` 会清；清的时机就是 src/ipclick/adapters/registry.py:44-47 `refresh()` → `browser_engines.refresh()` → `module_probe.invalidate()`，也就是文档下一段说的「点一下「刷新状态」」。段落自己前后矛盾。",
+  "suggestion": "改成「走 `importlib.util.find_spec()` 探测（不执行模块代码），结果带缓存；Web 端的「刷新状态」会清掉这份缓存重新探测，所以装完 / 卸完点一下就生效，不用重启服务」。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "### 重试 — 「不会重试的东西」",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "**不会重试的东西**：`AdapterError`（依赖缺失、引擎未就绪、脚本语法错、永久性导航错误）",
+  "reality": "后两类抛的是 `ValidationError` 不是 `AdapterError`：src/ipclick/adapters/base.py:65-70 `raise_if_permanent_navigation_error()` 抛 `ValidationError`，:73-81 `raise_if_script_error()` 同样抛 `ValidationError`。两者都不重试是对的（src/ipclick/adapters/retry.py:188 `except (ValidationError, AdapterError): raise`），但异常类型写错了——而且这俩映射成不同的 gRPC 码：`ValidationError` 是 ValueError 子类（src/ipclick/exceptions.py:32）→ INVALID_ARGUMENT，`AdapterError` → FAILED_PRECONDITION（src/ipclick/services/errors.py:52-55）。写 `except AdapterError` 的人会漏掉一半。",
+  "suggestion": "改成「`AdapterError`（依赖缺失、引擎未就绪）和 `ValidationError`（参数不合法、脚本语法错、永久性导航错误）都不重试」，并顺带写清 gRPC 码：前者 FAILED_PRECONDITION，后者 INVALID_ARGUMENT。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "### 重试 — 退避公式",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "等待时间 = `initial_backoff × exponent^已重试次数`，封顶 `max_backoff`。",
+  "reality": "少了抖动，而且抖动加在封顶**之后**。src/ipclick/adapters/retry.py:110-113 `delay_for()`：`capped = min(base_delay * exponent**attempt, max_backoff); return capped * uniform(*JITTER_RANGE)`，:25 `JITTER_RANGE = (0.8, 1.2)`。所以默认 `max_backoff = 30` 下单次等待实际能到 36 秒，而本页「超时」一节还要用这个公式去推最坏总耗时。",
+  "suggestion": "公式后面补一句「再乘一个 0.8~1.2 的随机抖动（避免同批请求齐步重试），抖动在封顶之后施加，所以单次等待上界其实是 `max_backoff × 1.2`」。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## 常见报错 表格下面那句",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "这四种说法刻意区分开：「装一下就能用」「再下个浏览器」「改配置」「改代码」",
+  "reality": "上面的表格是 6 行不是 4 行（httpx 已移除 / niquests 缺依赖 / camoufox 本体未就绪 / 适配器名拼错 / 服务端转发 / impersonate）。其中「服务端转发」那一行本身也不成立（见前一条）。",
+  "suggestion": "删掉那一行错报错之后，把「四种」改成与实际行数一致的说法，或者干脆写「这几类刻意区分开」。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## `niquests` — 引用块「requests 和 httpx 两个适配器不存在」",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "`requests` 和 `httpx` 两个适配器**不存在**……传这两个名字会得到一条明确的迁移提示",
+  "reality": "还有第三个也带专门提示：src/ipclick/adapters/registry.py:71-73 `_REMOVED_ADAPTERS[\"undetected_chromedriver\"]` = 「不会实现（与 patchright / camoufox 能力重叠）。需要反检测的 Chromium 用 pip install \"ipclick[patchright]\"，需要最彻底的指纹伪装用 pip install \"ipclick[camoufox]\"」。它在 protobuf 里也占着 `UC = 4`（src/ipclick/dto/proto/task.proto:22，注释「未实现」）。",
+  "suggestion": "这一段或「常见报错」表里加一行 `undetected_chromedriver`，说明它是「不会实现」而不是「还没做」，并指向 patchright / camoufox。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## 所有适配器共享的行为 开头那句",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "不管用哪个适配器，下面这些都一样——它们实现在基类里而不是各写一遍",
+  "reality": "这四项里只有一部分在基类。重试是 src/ipclick/adapters/retry.py 里的 `@retry()` 装饰器，贴在每个适配器自己的 `download` 上（curl_cffi_adapter.py:119、niquests_adapter.py:128、browser_adapter.py:453、drission_adapter.py:135）；按 host 限流在服务层（src/ipclick/services/task_service.py:311 `with self.host_limiter.acquire(...)`），根本不在 `DownloaderAdapter` 里。",
+  "suggestion": "改成「它们收敛在共享的一层里，而不是各写一遍：重试是统一的 `@retry()` 装饰器（`adapters/retry.py`），按 host 限流在服务层统一施加」。"
+ },
+ {
+  "doc": "Adapters.md",
+  "location": "## `curl_cffi` —— 默认",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "不传的话用适配器自己的默认。",
+  "reality": "SDK 侧在 DTO 里就把它填死了，走不到适配器的默认。src/ipclick/dto/models.py:179-180 `if self.adapter == IPClickAdapter.CURL_CFFI and not self.impersonate: self.impersonate = \"chrome\"`。适配器自己的 `DEFAULT_CHROME` 兜底（src/ipclick/adapters/curl_cffi_adapter.py:39、:64、:80）只在服务端直接构造适配器时才用得上。",
+  "suggestion": "改成「不传的话 SDK 会自动填 `impersonate=\"chrome\"`（由 curl_cffi 解析成它当前版本的 Chrome 指纹）」。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 配置 的 toml 块 + ### `wait_until` 表格",
+  "kind": "stale",
+  "severity": "high",
+  "claim": "wait_until = \"load\"            # load / domcontentloaded / networkidle / commit；表格里 `load` 标着「所有资源加载完（默认）」",
+  "reality": "默认是 `networkidle`。src/ipclick/adapters/browser_settings.py:55 `wait_until: str = \"networkidle\"`；src/ipclick/configs/default_config.toml:372-381 有一整段讲为什么从 load 改成 networkidle（load 之后才由 JS 填进来的内容会被**静默丢掉**，响应仍是 200）。照文档以为默认是 load 的人，会对实测耗时和抓到的 DOM 都判断错。",
+  "suggestion": "toml 块改成 `wait_until = \"networkidle\"`，表格里把「（默认）」从 `load` 移到 `networkidle`，并把 default_config.toml:374-380 那段理由（load 会静默少一块内容）搬过来。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "### `wait_until` 表格下面的告警",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "带 WebSocket、SSE 或定时轮询的页面**不要用 `networkidle`**——网络永远不会静默，每个请求都会耗满 `page_load` 才返回。",
+  "reality": "这个坑代码里已经兜住了，而且 networkidle 就是现在的默认值。src/ipclick/adapters/browser_adapter.py:50-51 `_goto_state()` 在 wait_until 是 networkidle 时先按 `load` 完成导航（:239 `page.goto(..., wait_until=_goto_state(...))`），:54-65 `_settle()` 再额外等 networkidle，预算是 `min(settle_timeout_ms, page_timeout_ms)`（默认 settle=5s，不是 page_load=30s），等不到只打一条 warning 并按 load 时的内容返回。所以最坏多花 5 秒，不会失败、也不会耗满 page_load。",
+  "suggestion": "整段重写：说明 networkidle 是默认值、经典风险已被「先 load 再等 settle 秒」的两段式兜住，最坏代价是多花 `[BROWSER.timeout].settle` 秒；长连接页面想省掉这几秒就把 settle 设 0 或把 wait_until 改回 load。表格里 networkidle 那行的「可能一直等到超时」也要删掉。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 其它渲染参数 的代码示例",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "d.get(url, adapter=\"browser\",\\n      wait_for_selector=\"#content\",\\n      wait_for_timeout=2000,\\n      screenshot=True)",
+  "reality": "这三个参数会被静默丢掉。src/ipclick/sdk.py:61-78 `_TASK_FIELDS` 不含它们，:281-282 未列名的 kwargs 全被塞进 `passthrough` 再 json 序列化成 `kwargs` 字段；而浏览器适配器从头到尾不读 `kwargs`——src/ipclick/adapters/browser_adapter.py:444-447 是从 `automation_config` 的 JSON 里取 `wait_for_selector` / `wait_for_timeout` / `screenshot` / `scroll_to_bottom`（DrissionPage 同理，drission_adapter.py:235-251）。请求会照常成功，只是既不等元素也不截图，没有任何报错。同一 wiki 的 SDK-Usage.md「浏览器渲染」一节用的才是正确写法。",
+  "suggestion": "改成 `automation_config=json.dumps({\"wait_for_selector\": \"#content\", \"wait_for_timeout\": 2000, \"screenshot\": True})`，并补上同样只能从这里传的 `wait_until` / `block_resources` / `scroll_to_bottom`。顺便说明这些参数写错名字不会报错、只会被忽略。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 性能 — 关键改动第 3 条 与上方耗时表格",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "**永久性导航错误不重试**：`ERR_NAME_NOT_RESOLVED`、`ERR_CONNECTION_REFUSED` 这类错误重试三次还是同样的结果。（表格：永久性导航错误（域名不存在等）| **0.2 s**（原先 16 s））",
+  "reality": "举的两个例子都不在名单里，实际会照常重试。src/ipclick/adapters/base.py:56-62 `_PERMANENT_NAV_ERRORS = (\"ERR_UNSAFE_PORT\", \"ERR_UNKNOWN_URL_SCHEME\", \"ERR_INVALID_URL\", \"ERR_DISALLOWED_URL_SCHEME\", \"ERR_BLOCKED_BY_CLIENT\")`，:65-70 只对命中这些标记的错误抛 `ValidationError` 从而跳过重试。`ERR_NAME_NOT_RESOLVED`（就是表格里的「域名不存在」）和 `ERR_CONNECTION_REFUSED` 都不命中，所以那一行 0.2s 的承诺对它举的例子不成立。",
+  "suggestion": "把例子换成名单里真有的：`ERR_UNSAFE_PORT`、`ERR_INVALID_URL`、`ERR_UNKNOWN_URL_SCHEME`、`ERR_DISALLOWED_URL_SCHEME`、`ERR_BLOCKED_BY_CLIENT`（即「URL 本身就不合法/被禁」这一类），表格那行的括号也从「域名不存在等」改成「非法 URL / 被禁协议等」。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 配置 的 `[BROWSER.timeout]` 块",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "[BROWSER.timeout]\\npage_load = 30\\nscript_exec = 60",
+  "reality": "漏了第三个键 `settle`，而它正是让 networkidle 默认值安全的那一项。src/ipclick/adapters/browser_settings.py:53 `settle_timeout: float = 5.0`、:104 从 `timeout.get(\"settle\")` 解析（`minimum=0.0`，0 表示不额外等）；src/ipclick/configs/default_config.toml:430-432 有注释。全 wiki 都搜不到 `settle`。",
+  "suggestion": "补 `settle = 5`，注释写「`wait_until = \"networkidle\"` 时，load 之后额外等网络空闲的预算上限（秒）；等不到不算失败，只按 load 时的内容返回。设 0 = 不等」。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "### `max_pages`",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "同时打开的页面上限。无头浏览器每个页面几十到上百 MB，不设上限很容易把机器打满。超出的请求排队等待。",
+  "reality": "两件事没写。(1) `max_pages = 0` 是「按可用内存自动推导」：src/ipclick/adapters/browser_settings.py:183-197 `resolve_max_pages()`，单页预算 camoufox 400MB / chromium 系 250MB（:127-133），给系统留 1GB（:135），硬上限 16（:137），容器里优先读 cgroup 而不是 /proc/meminfo（:147-162）。(2) 这一项对 DrissionPage 完全无效：src/ipclick/adapters/drission_adapter.py:73 `ThreadPoolExecutor(max_workers=1)`，所有渲染串行走一个线程——而 DrissionPage 正是 Windows 的默认引擎。",
+  "suggestion": "补一段 `max_pages = 0` 的自动推导规则（为什么按内存而不是核数、容器里读 cgroup），并明确标注「只对 playwright / patchright / camoufox 生效；DrissionPage 固定串行，一次只渲染一个页面」。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 配置 的 toml 块（user_agent / viewport 两行）",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "user_agent = \"\"                # 留空则每次随机\\nviewport = { width = 1920, height = 1080 }",
+  "reality": "这两项在 camoufox 上被直接忽略，而 camoufox 是 Linux/macOS 的默认引擎。src/ipclick/adapters/browser_adapter.py:418-423：引擎属于 `FINGERPRINT_MANAGED`（src/ipclick/adapters/browser_engines.py:98，只含 camoufox）时既不设 `viewport` 也不设 `user_agent`，填了 user_agent 只会打一条 debug 日志「camoufox 自带指纹伪装，忽略 [BROWSER].user_agent」；只有非 camoufox 引擎才把两者写进 context。",
+  "suggestion": "两行后面各加一句「只对 playwright / patchright / DrissionPage 生效；camoufox 自带指纹管理，两项都会被忽略（默认引擎在 Linux/macOS 上就是 camoufox）」。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "### `block_resources` —— 最有效的提速手段",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "可选值：`image` `media` `font` `stylesheet` `script` `xhr` `fetch` `websocket` `other`。",
+  "reality": "这 9 个值只在 Playwright 家族按 `resource_type` 精确拦截（src/ipclick/adapters/browser_adapter.py:226-235 `context.route(\"**/*\")` + `route.request.resource_type in blocked`）。DrissionPage 走的是 URL 后缀通配（src/ipclick/adapters/drission_adapter.py:293-306 `_RESOURCE_PATTERNS`），只覆盖 image / media / font / stylesheet / script，且靠扩展名匹配；`xhr` / `fetch` / `websocket` / `other` 映射到空 pattern，填了通过校验但一条都拦不掉——而 DrissionPage 是 Windows 默认引擎。",
+  "suggestion": "在可选值后面加一句：`xhr` / `fetch` / `websocket` / `other` 只在 playwright / patchright / camoufox 上有效；DrissionPage 按 URL 后缀拦，只认前五类，且没有扩展名的请求拦不到。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 两步安装 的报错示例",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "FAILED_PRECONDITION: 引擎 camoufox 的浏览器本体未就绪，请执行 python -m camoufox fetch",
+  "reality": "gRPC 码对（src/ipclick/services/errors.py:55 `AdapterError → FAILED_PRECONDITION`），但这句文本仓库里不存在。实际是 src/ipclick/adapters/browser_engines.py:332-336 拼出来的 `浏览器引擎 'camoufox' 不可用（包已装，浏览器本体未就绪）：<路径> 不存在，需要 python -m camoufox fetch。安装：pip install \"ipclick[camoufox]\" && python -m camoufox fetch`（路径来自 :184-193 `_camoufox_browser_ready()`）。Adapters.md「常见报错」表里也是这句改写过的文本。",
+  "suggestion": "换成真实报错原文（可以截短路径），这样用户能拿报错去搜。两页一起改。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 排查 — 最后一句",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "Web 管理端的总览页也会显示每个引擎的三态：**未安装 / 包已装但本体未就绪 / 就绪**。",
+  "reality": "是四态，且标签不一样。src/ipclick/web/templates/base.py:239-247 `component_badge()` 返回 `未装` / `缺本体` / `本体未知` / `可用`；`本体未知` 对应 `browser is None`，也就是包装了但探不出本体——DrissionPage 在 PATH 上找不到 Chrome 时就是这个状态（src/ipclick/adapters/browser_engines.py:239-257 返回 `None`）。EngineStatus.label（同文件 :276-284）另有一套措辞：`包未安装` / `包已装，浏览器本体未就绪` / `包已装，本体未知` / `可用`。",
+  "suggestion": "改成四态并用界面上真实的文案：`未装` / `缺本体` / `本体未知` / `可用`，并说明「本体未知」多半是 DrissionPage 在 PATH 上没找到 Chrome，可以用 `[BROWSER].executable_path` 指过去。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 排查 — `ipclick config-info` 那两行",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "ipclick config-info     # 看\"浏览器引擎\"与\"本体是否就绪\"两行",
+  "reality": "实际输出的标签是 `引擎:` 和 `浏览器本体:`（src/ipclick/cli/main.py:289-290），同一段还会打 `页面上限:`（:293，带 auto 标注）和 `允许页内 JS:`（:294），后两行排查浏览器问题时同样有用。",
+  "suggestion": "引号里的字改成命令真实打印的 `引擎:` / `浏览器本体:`，并提一句同段还有 `页面上限:` 和 `允许页内 JS:`。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 四个引擎怎么选 表格 camoufox 行",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "camoufox | Firefox | 最彻底（改的是内核层） | 浏览器本体：**自带一份，约 1 GB**",
+  "reality": "和本页下一节自相矛盾。pip 包只有几 MB，那 1 GB 的 Firefox 要单独 `python -m camoufox fetch` 下到 `~/.cache/camoufox`（src/ipclick/adapters/browser_engines.py:90 `INSTALL_HINTS[\"camoufox\"]`、:175-193 `_resolve_camoufox_binary()` / `_camoufox_browser_ready()`；default_config.toml:345-346）。本页「两步安装」和「装引擎」两节说的都是「不随 pip 包一起装」。",
+  "suggestion": "这一格改成「自己那份 Firefox，需 `python -m camoufox fetch` 单独下（约 1 GB，装在 ~/.cache/camoufox）」——「自带」两个字容易被读成 pip 装完就有了。"
+ },
+ {
+  "doc": "Browser-Rendering.md",
+  "location": "## 装引擎：也可以在 Web 端点按钮",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "`/components` 页列出四个渲染引擎的**两级**安装状态（Python 包 / 浏览器本体），可以就地装包、下载本体、卸载。",
+  "reality": "四个引擎里只有三个能在页面上「下载本体」。src/ipclick/components.py:70-78 DrissionPage 的 `browser_command=\"\"`（它用本机已装的 Chrome），src/ipclick/web/templates/components.py:214-219 只在 `component.get(\"browser_command\")` 非空时才渲染「下载浏览器本体」按钮。",
+  "suggestion": "补一句「DrissionPage 用本机已装的 Chrome，没有「下载本体」这一步，页面上只有装包 / 卸载两个按钮；它的本体状态是探测 PATH 上有没有 Chrome/Chromium/Edge」。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 9-11 行（开头的第二个实例示例）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "# 同一目录起第二个实例：gRPC 与 Web 两个端口都要岔开\nipclick run --port 9528 --web-port 9531 -w",
+  "reality": "9528 就是 gRPC 的默认端口（src/ipclick/ports.py:6 `DEFAULT_GRPC_PORT = 9528`，Web 默认是 9527，ports.py:8）。所以 `--port 9528` 什么也没岔开，第二个实例照抄这行会在绑定 gRPC 端口时直接死掉（src/ipclick/server.py:343 `raise RuntimeError(f\"Failed to bind to address {self.listen_addr}\")`）。单进程默认路径 `reuseport=False`（server.py:495），撞端口必崩。",
+  "suggestion": "把 gRPC 端口换成一个真的没被占的号，例如 `ipclick run --port 9628 --web-port 9531 -w`；并顺带说明 9528/9527 分别是 gRPC / Web 的默认值。Troubleshooting.md:299 有同一处错误，一起改。"
+ },
+ {
+  "doc": "Observability.md",
+  "location": "第 109-117 行「统计」的 `r.stats(days=30)` 示例输出",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "r.stats(days=30)\n# {\n#   \"total\": 12045, \"ok\": 11890, \"failed\": 155,\n#   \"success_rate\": 98.7, \"avg_ms\": 412.3, \"bytes\": 1502398112,\n#   \"by_adapter\": {...},\n#   \"source\": \"sqlite\", \"dropped\": 0, \"sqlite_failed\": False,\n# }",
+  "reality": "这些键没有一个在顶层。`TraceRecorder.stats()`（src/ipclick/trace.py:944-949）返回 `{\"process\": <Counters.snapshot()>, \"recorder\": <status()>}`，开了 sqlite 才再合入 `window_days` / `window` / `daily` / `top_hosts`（trace.py:951-971）。`total`/`ok`/`success_rate`/`avg_ms`/`bytes`/`by_adapter` 在 `process` 里（trace.py:260-276），`source`/`dropped`/`sqlite_failed` 在 `recorder` 里（trace.py:920-941）。实测 `r.stats(days=7).keys()` == `['process','recorder']`。",
+  "suggestion": "把示例换成真实结构，并说明两层的分工：`process` 是本进程实时计数、`recorder` 是记录后端状态、`window`/`daily`/`top_hosts` 只在 sqlite_enabled 时出现。"
+ },
+ {
+  "doc": "Observability.md",
+  "location": "第 91-99 行「查询」代码块",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "r.recent(limit=50)                              # 内存里最近的\nr.query(limit=100, status_class=\"failed\")       # 落盘的，可筛选",
+  "reality": "`TraceRecorder.query()` 返回的是 `tuple[list[TraceRecord], str]` —— 记录列表加数据来源标记（src/ipclick/trace.py:888-914，`return (self.sink.query(...), \"sqlite\")` / `return self.recent(...), \"memory\"`）。示例把它和 `recent()`（trace.py:875-886，返回纯列表）并列，读者会直接 `for r in r.query(...)`，拿到的却是 (list, str) 两个元素。",
+  "suggestion": "写成 `records, source = r.query(limit=100, status_class=\"failed\")`，并说明 source 是 `\"sqlite\"` 还是 `\"memory\"`（sink 挂了会自动退回内存）。"
+ },
+ {
+  "doc": "Troubleshooting.md",
+  "location": "第 84-88 行 `### ValidationError: 不允许的协议`，以及第 18-26 行的分类表与「只有瞬时传输故障返回 -1」",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "### `ValidationError: 不允许的协议`\n`[SECURITY].allowed_schemes` 只放行 `http` / `https`。……\n**只有瞬时传输故障返回 `-1`。** 把用法错误伪装成网络故障会让人查错方向——这是刻意的设计。",
+  "reality": "协议/SSRF 拦截根本不是 ValidationError，也确实返回 -1。链路是：服务端抛 `URLNotAllowedError`（src/ipclick/utils/url_util.py:107，在 services/task_service.py:194 触发）→ 映射成 gRPC `PERMISSION_DENIED`（src/ipclick/services/errors.py:53）→ 客户端 `_rpc_error` 没有 PERMISSION_DENIED 分支，落到兜底 `TransportError`（src/ipclick/sdk.py:239-241）→ `request()` 又把 TransportError 吞掉转成错误响应（src/ipclick/sdk.py:399-403 `except TransportError: return DownloadResponse.from_error(str(e), url=url)`）。调用方最终看到的是 `resp.status_code == -1`、`resp.error` 里一句 `gRPC 调用失败 [StatusCode.PERMISSION_DENIED]: 不允许的协议 …`。照文档写 `except ValidationError` 永远抓不到；照分类表把 -1 当成「网络/目标站点问题」正好查错方向。",
+  "suggestion": "两处一起改：(1) 这一节改成「表现为 `status_code == -1`，`resp.error` 里带 `PERMISSION_DENIED: 不允许的协议`」，或在 sdk 里补 PERMISSION_DENIED → URLNotAllowedError 的映射再让文档成立；(2) 分类表里给 -1 补一句「URL 策略拒绝也走这条，先看 `resp.error` 里有没有 PERMISSION_DENIED 再判断是不是网络问题」。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 101 行「请求流 /trace」",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "每个请求一条记录，**实时刷新**（每 3 秒）。",
+  "reality": "默认 5 秒：`DEFAULT_LIVE_MS = 5000`（src/ipclick/web/templates/trace.py:18），渲染成 `data-live-interval=\"{live_ms}\"`（trace.py:128），前端 `applyInterval(parseInt(live.dataset.liveInterval || '5000'))`（src/ipclick/web/assets.py:829）。而且页面上有档位切换：关闭 / 1 秒 / 5 秒 / 30 秒（`LIVE_INTERVALS`，trace.py:11-16，控件在 trace.py:29-39），档位会 replaceState 写回地址栏（assets.py:837-842）。",
+  "suggestion": "改成「默认每 5 秒；页面右上角可切 关闭 / 1 秒 / 5 秒 / 30 秒，档位记在地址栏里，收藏/分享链接都带着」。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 117 行",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "支持按状态、适配器、节点、关键词筛选。",
+  "reality": "没有节点筛选。`TracePage._query_records` 只取 status / adapter / q / limit 四项（src/ipclick/web/pages/trace.py:45-50），再传给 `recorder.query(limit, status_class, adapter, keyword)`（pages/trace.py:56-61）；表单也只渲染 状态 / 适配器 / URL 包含 / 条数 四个控件（src/ipclick/web/templates/trace.py:131-141）。节点只是表格里的一列，不能过滤。",
+  "suggestion": "去掉「节点」，写成「按状态、适配器、URL 关键词、条数筛选」；状态可选值顺带列全：全部 / 只看失败 / 2xx / 3xx / 4xx / 5xx / 连接失败（templates/trace.py:117-125）。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 76-330 行「页面」一节（对照第 59 行「六个页面」）",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "（左导航）六个页面 …… 随后只有 总览 / / 请求流 /trace / 试一试 /test / 组件 /components / 配置 /config 五节（外加「集群节点管理」作为配置页分页）",
+  "reality": "导航第六项是 `(\"/skill\", \"AI 接入\", \"sparkles\")`（src/ipclick/web/templates/base.py:44-51），文档整页没提。此外 `/skill.md`（下载 SKILL.md）、`/deploy`、`/deploy.zip`（按节点生成部署 toml/env、打 ZIP）也都是实存路由（src/ipclick/web/server.py:279-300），文档同样没有。",
+  "suggestion": "补一节「AI 接入 `/skill`」（页面 + `/skill.md` 下载），并把 `/deploy` / `/deploy.zip` 写进「集群节点管理」那一节——它是从节点列表点进去的部署清单页。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 107-115 行请求流的列说明表",
+  "kind": "stale",
+  "severity": "medium",
+  "claim": "| 列 | 说明 | 时间 / 节点 / 适配器 / 方法 / URL / 状态码 / 耗时 / 重试 |",
+  "reality": "`trace_table` 的表头是 时间 / 状态 / 方法 / URL / 适配器 / 节点 / 耗时 / **大小** / （无名标记列）（src/ipclick/web/templates/base.py:282-286）。差异有三处：文档漏了「大小」列；把「方法 / URL」写成一列而实际是两列；把「重试」当成独立列，实际重试是标记列里的一个 pill，和「转发」「流式」「排队 Nms」共用同一列（base.py:255-264）。",
+  "suggestion": "按 base.py:282-286 的真实表头重排，并说明最后一列是标记位：转发 / 流式 / 重试 N / 排队 Nms。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 113 行",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "| 状态码 | `-1` 表示传输故障 |",
+  "reality": "界面上不显示 -1。`status_pill` 对 `status_code < 0` 渲染的是文字 pill「失败」（src/ipclick/web/templates/base.py:78-79 `if status_code < 0: return pill(\"失败\", \"bad\")`）。原始 -1 只出现在 `/api/trace` 的 JSON 里（pages/trace.py:99 `\"status_code\": r.status_code`）。",
+  "suggestion": "改成「传输故障显示为红色的『失败』标签（JSON 接口里是 -1）」。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 285-297 行「保存即生效，不用重启」",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "保存会**原地重建** `ClusterConfig` 与 `NodePool`：新节点立刻参与转发轮询……",
+  "reality": "多进程模式下完全不热更新。`PageContext.hot_reload_cluster` 先算 `resolve_processes(configured_processes)`，>1 就直接 return，只留一条提示「当前为多进程模式：集群配置已保存，需重启 ipclick 才会在全部 worker 生效」（src/ipclick/web/pages/context.py:186-193）。而「工作进程数」正是配置页上可编辑的一项（src/ipclick/web/editable.py，SERVER.processes）。另外单进程且未开转发时走的是 `_node_pool.stop()` + `_start_node_pool()`（src/ipclick/server.py:200-203），健康计数会清零——「按 id 复用已有节点状态」只在 ForwardingTaskService 那条路成立（cluster/forwarder.py:192 → cluster/pool.py:144-168）。",
+  "suggestion": "加一句前提：「仅单进程模式（`[SERVER].processes = 1`，默认）。多进程时配置只写盘，页面会明确提示需要重启」；并把「复用节点状态」限定为开启服务端转发的情形。Troubleshooting.md:266「节点列表是例外……不用重启」同样要加这个前提。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 247 行可改配置分组表「连接池」一行",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "| 连接池 | 连接池总上限、长连接保活上限（**只有 niquests 读这两项**） |",
+  "reality": "`max_connections` 不止 niquests 读。curl_cffi 适配器的异步会话直接用它：`_curl_cffi.AsyncSession(max_clients=self.settings.max_connections, ...)`（src/ipclick/adapters/curl_cffi_adapter.py:92）。niquests 读的是两项（niquests_adapter.py:87-88 `pool_connections=max_keepalive_connections, pool_maxsize=max_connections`）。所以「只有 niquests」对 `max_keepalive_connections` 成立，对 `max_connections` 不成立（开 `[SERVER].async_mode` 时默认适配器就会读它）。",
+  "suggestion": "改成「长连接保活上限只对 niquests 生效；连接池总上限 niquests 读，curl_cffi 在异步模式下也当作会话并发上限用」。src/ipclick/web/editable.py:253 的 hint 文案有同样问题，可以一起修。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 363-369 行「关于页面里的 JavaScript」",
+  "kind": "stale",
+  "severity": "medium",
+  "claim": "页面里只有几十行 JS，因为有三件事没有它做不好：手动切主题、装依赖的状态轮询、请求流的局部刷新。除此之外一行不多写。",
+  "reality": "两段脚本合起来约 365 行：`SCRIPT_BOOT` 是 src/ipclick/web/assets.py:487-501，`SCRIPT_MAIN` 是 assets.py:503-853。功能块有六个，源码里各自带标题注释：主题（assets.py:507）、弹窗（540）、复制到剪贴板（569）、就地 POST「测试连接 / 装卸依赖」（593）、按浏览器时区显示时间（754）、实时刷新与档位切换（775）。",
+  "suggestion": "把行数改成「三百多行」，并把六件事列全——尤其「按看的人的时区渲染时间」（assets.py:761-773，解决容器跑 UTC 时时间对不上表），那是这一节最值得写下来的取舍之一。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 131-133 行「试一试 /test」",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "可以选：方法、适配器、超时、是否走代理、`automation_script`（需要服务端 `allow_scripts = true`）。",
+  "reality": "表单实际接收的字段远多于此（src/ipclick/web/pages/sandbox.py:220-272 与 _apply_body/_apply_maps）：`method`、`adapter`、`timeout`、`max_retries` 与 `retry_backoff`、`impersonate`（仅 curl_cffi）、`verify`、`allow_redirects`、`headers`、`cookies`、`params`、`body` + `body_kind`（raw/json）、`allowed_status_codes`、`proxy_mode`/`proxy_url`、**`automation_config`**、`automation_script`、`target_node`。漏掉 `automation_config` 尤其可惜——Recipes.md 里教的 `wait_for_selector` / `block_resources` 就是从这里试的。",
+  "suggestion": "把列表补全，至少补上请求头 / cookie / 查询参数 / 请求体（raw 或 JSON）/ 允许的状态码 / 重试次数 / `automation_config`。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 147-149 行「指定目标节点」",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "开了服务端转发时多一个\"目标节点\"下拉，选中后**跳过负载均衡**强制打到那一台。",
+  "reality": "只要 `[CLUSTER].nodes` 非空就有这个下拉，跟转发开没开无关。`PageContext.target_nodes()` 在拿不到运行时节点池时会退回读配置里的 `[CLUSTER].nodes`（src/ipclick/web/pages/context.py:131-150），转发只决定 `forwarding` 标记；模板据此改默认项的文字——转发开着是「按策略自动选（默认）」，没开是「本机执行（默认）」（src/ipclick/web/templates/sandbox.py:260-264）。没开转发时点名走的是 `_direct_send` 直连（pages/sandbox.py:209-218）。",
+  "suggestion": "改成「配了集群节点就会多一个『目标节点』下拉（转发开着时默认项是『按策略自动选』，没开则是『本机执行』）；点名后跳过负载均衡直连那一台」。"
+ },
+ {
+  "doc": "Observability.md",
+  "location": "第 101 行、第 84 行（失败索引）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "`status_class` 可选 `ok` / `failed`。`failed` 的定义是 `status_code < 0 或 >= 400`。…… **专门的失败索引** —— `WHERE status_code < 0 OR status_code >= 400` 的部分索引",
+  "reality": "分界线是 200 不是 0。`_status_clause(\"failed\")` = `\"status_code < 200 OR status_code >= 400\"`（src/ipclick/trace.py:766），偏索引也是 `CREATE INDEX ... WHERE status_code < 200 OR status_code >= 400`（trace.py:324），`TraceRecord.ok` 是 `200 <= status_code < 400`（trace.py:82）。另外 `ok` 根本不是受支持的取值：`_status_clause` 的映射表里没有它（trace.py:760-768），sqlite 路径会退化成不加任何 WHERE（返回全部），内存路径 `_matches` 走 `record.status_class == \"ok\"`（trace.py:989），而 `classify_status` 只产出 failure/2xx/3xx/4xx/5xx（trace.py:39-49），永远匹配不上——同一个参数在两条路上一个「全给」一个「全不给」。",
+  "suggestion": "把两处 `< 0` 改成 `< 200`；把可选值改成实际支持的 `2xx` / `3xx` / `4xx` / `5xx` / `failure` / `failed`（`error` 是 `failed` 的别名），删掉 `ok`。"
+ },
+ {
+  "doc": "Observability.md",
+  "location": "第 119-120 行",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "统计结果有 **10 秒的窗口缓存**。Web 端每 2 秒轮询一次，不缓存的话每次都会对整个保留期做一次聚合。",
+  "reality": "10 秒缓存对（`WINDOW_CACHE_TTL = 10.0`，src/ipclick/trace.py:34，用在 trace.py:951-971）；轮询周期不是 2 秒。总览页写死 5 秒（src/ipclick/web/templates/dashboard.py:59 `data-live-interval=\"5000\"`），请求流页默认 5 秒且可切 1/5/30 秒或关闭（templates/trace.py:11-18）。",
+  "suggestion": "把「每 2 秒」改成「默认每 5 秒（请求流页最快可切到 1 秒）」——顺带说明这就是为什么缓存 TTL 取 10 秒。"
+ },
+ {
+  "doc": "Troubleshooting.md",
+  "location": "第 31-35 行「端口被占用」",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "```\nFailed to bind to port 9528\n```",
+  "reality": "实际文案是 address 不是 port：`raise RuntimeError(f\"Failed to bind to address {listen_addr}\")`（src/ipclick/server.py:343，异步版 src/ipclick/async_server.py:127）。`listen_addr` 是 `host:port` 形式，所以真实输出形如 `Failed to bind to address [::]:9528`。拿文档里那句去 grep 日志会一无所获。",
+  "suggestion": "改成 `Failed to bind to address [::]:9528`（并说明前半段取决于 `[SERVER].host`，默认 `[::]`）。"
+ },
+ {
+  "doc": "Troubleshooting.md",
+  "location": "第 35-40 行",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "IPClick 显式关掉了 `SO_REUSEPORT`，所以端口撞了会**直接起不来**。gRPC 默认是开着它的……宁可起不来。",
+  "reality": "只在单进程默认路径成立。`server_options(..., reuseport=False)` 时才写 `(\"grpc.so_reuseport\", 0)`（src/ipclick/rpc/options.py:59），而多进程模式刻意传 `reuseport=True`（src/ipclick/server.py:492 `build(enable_web=..., reuseport=True).start()`，对照单进程 server.py:495 的 `reuseport=False`）。multiprocess.py 的模块 docstring 和日志都写明「多进程模式会打开 SO_REUSEPORT」（src/ipclick/multiprocess.py:1、45、57）。也就是说 `[SERVER].processes > 1` 时，这条「宁可起不来」的保证不成立。",
+  "suggestion": "补上限定：「单进程模式（默认）下显式关掉 SO_REUSEPORT……；`[SERVER].processes > 1` 时反过来必须打开它——多个 worker 就是靠它共享同一个端口，此时端口冲突不会再以起不来的形式暴露。」"
+ },
+ {
+  "doc": "Troubleshooting.md",
+  "location": "第 184 行小节标题",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "### 日志说\"无法识别本节点身份\"",
+  "reality": "日志里没有这句话。实际文案是 `未能在 nodes 里识别出本节点（监听 {server_host}:{server_port}）。本节点将只转发、不执行任务；如需参与轮询请设置 [CLUSTER].self_id`（src/ipclick/cluster/forwarder.py:377-380）；未开转发时降级为 debug 且文案不同（forwarder.py:382）。相邻的两个告警是 `[CLUSTER].self_id = ... 不在 nodes 列表里`（forwarder.py:359-362）和 `有多个节点匹配本机监听地址（...），请显式设置 [CLUSTER].self_id`（forwarder.py:373）。",
+  "suggestion": "标题改成日志里真有的串，比如 `### 日志说\"未能在 nodes 里识别出本节点\"`；正文顺带列出另外两种（self_id 不在列表里 / 多个节点都匹配本机）——它们的处理动作各不相同。"
+ },
+ {
+  "doc": "Troubleshooting.md",
+  "location": "第 120 行小节标题",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "### `FAILED_PRECONDITION: 引擎 X 的浏览器本体未就绪`",
+  "reality": "gRPC 码对（AdapterError → FAILED_PRECONDITION，src/ipclick/services/errors.py:55），但没有以「引擎 X」开头的文案。实际会看到的是 `浏览器引擎 'camoufox' 不可用（包已装，浏览器本体未就绪）：…`（src/ipclick/adapters/browser_engines.py:333 拼 EngineStatus.label，label 见 browser_engines.py:281），或 `Camoufox 浏览器本体未就绪：… 请先执行 python -m camoufox fetch`（browser_engines.py:402）/ `Camoufox 浏览器本体不存在：{path}`（browser_engines.py:372）。",
+  "suggestion": "标题换成 `FAILED_PRECONDITION: 浏览器引擎 'X' 不可用（包已装，浏览器本体未就绪）`，正文可以提一句 camoufox 另有一条自己的文案。"
+ },
+ {
+  "doc": "Recipes.md",
+  "location": "第 230-240 行「把 4xx 当成正常结果」",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "resp = d.get(url, allowed_status_codes=[200, 404])\n…这也会让适配器**不再为这个状态码重试**——省掉三次无意义的等待。",
+  "reality": "404 本来就不重试，这个例子省不掉任何等待。默认重试状态码集合是 `DEFAULT_RETRY_STATUS_CODES = frozenset({429, 500, 502, 503, 504})`（src/ipclick/adapters/settings.py:10），判定在 `retries_status`：`status in self.retry_codes and status not in self.allowed_status_codes`（src/ipclick/adapters/retry.py:104-108）。也就是说 `allowed_status_codes` 只对 429/5xx 才有「顺带免掉重试」的效果。",
+  "suggestion": "要么把例子换成 429（如 `allowed_status_codes=[200, 429]`，说明这样就不会等三轮退避），要么保留 404 例子但把那句话改成「对 429/5xx 还会顺带免掉重试；404 本来就不在默认重试集合里」。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 80-87 行「总览 /」",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "主区（每 5 秒自动更新，只换那一块，不重载整页）：\n- 请求统计…… - 状态码分布条 - 各适配器…… - 最近请求 - 集群拓扑与各节点健康状况",
+  "reality": "只有前两项在实时区里。`data-live-src=\"/fragment/dashboard\"` 的那个 div 只包着 `dashboard_live(snapshot)`（src/ipclick/web/templates/dashboard.py:59），而 `dashboard_live` 只渲染统计卡片 + 状态分布条（dashboard.py:183-198）。「各适配器」「最近请求」「集群」是同级但在 live div 外面的静态 card（dashboard.py:61-83），要刷整页才更新。",
+  "suggestion": "把五项拆成「每 5 秒自动更新：请求统计 + 状态码分布条」和「随整页渲染：各适配器 / 最近请求 / 集群」两组。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 86-87 行与第 386-394 行 API 表",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "（总览主区）- 集群拓扑与各节点健康状况 …… （API 表只列 /api/status、/api/trace、/api/components/*、/api/nodes/probe）",
+  "reality": "总览的集群表格不是纯展示：每行带一个「摘除 / 恢复」按钮，POST 到 `/action`（src/ipclick/web/templates/dashboard.py:285-294 生成 `<form method=\"post\" action=\"/action\">` + `hidden_fields(csrf, \"drain\"|\"undrain\")`；路由在 src/ipclick/web/server.py:349-350，落到 server.py:207-215 的 `_web_action`）。文档既没说总览能摘节点，也没把 `/action` 列进接口表。",
+  "suggestion": "在总览一节点明「集群卡片里可以就地手动摘除 / 恢复节点」，并把 `POST /action`（drain / undrain，需 CSRF）补进接口表。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 181-185 行组件状态三态表",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "| 未装 | 缺本体 | 可用 |（每个组件显示两级状态）",
+  "reality": "还有第四种徽标「本体未知」：`component_badge` 在 `browser is None and kind == \"browser\"` 时返回 `pill(\"本体未知\", \"warn\")`（src/ipclick/web/templates/base.py:245-246）。它来自 `browser_ready` 返回 `None` 的情形，例如 camoufox 包在但 `camoufox.pkgman` 导不进来（src/ipclick/adapters/browser_engines.py:187-188），或引擎不在已知分支里（browser_engines.py:172）。EngineStatus.label 也有对应的「包已装，本体未知」（browser_engines.py:283-284）。",
+  "suggestion": "表里加一行「本体未知 —— 包在，但探测不出本体状态（多半是包装坏了）—— 建议重装该组件或手动跑一次 fetch/install」。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 305-312 行「测试连接」",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "结论分三种，因为排查方向完全不同：（连不上 / 鉴权不通过 / 通过（对方未设防））",
+  "reality": "是四种。`_probe_title` 依次返回「连不上」「鉴权不通过」「通过（对方未设防）」「通过」（src/ipclick/web/pages/settings.py:34-41）。文档漏掉的正是最常见的那个——一切正常的「通过」。",
+  "suggestion": "改成「结论分四种」并把「通过 —— 连上了、令牌对、对端也开了鉴权」列进表格；三种「要接着查」的保持现在的说明。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 25-30 行 `[WEB]` 配置块与第 42-49 行的告示框",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "host = \"127.0.0.1\"     # 默认只监听本机 …… **默认只监听 `127.0.0.1`。**……要远程访问请用 SSH 隧道",
+  "reality": "默认值对，但还有两个一行就能对外的命令行开关，文档全篇没提：`--web-host`（覆盖 `[WEB].host`）和 `--web-lan`（等价于 `--web-host 0.0.0.0`），见 src/ipclick/cli/main.py:143-152；两者冲突时会 UsageError（main.py:166-169）。真监听到非回环地址时启动会打两条告警（src/ipclick/web/server.py:115-125）。default_config.toml:447 也明确提到了 `ipclick run -w --web-lan`。",
+  "suggestion": "在告示框里补一句：「局域网内自用可以 `ipclick run -w --web-lan`（等于 `--web-host 0.0.0.0`），此时启动会打两条明文 HTTP 告警——跨网段仍然请走隧道或反代」。"
+ },
+ {
+  "doc": "Web-Console.md",
+  "location": "第 209-212 行",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "装的**不是** `ipclick[extra]`，而是从本机 ipclick 自己的元数据（`Requires-Dist`）读出来的依赖列表。……钉了版本又要求该版本能在索引上找到——本地开发版必然卡住。",
+  "reality": "读不到元数据时确实会回落到钉版本的那条路：`_install_targets` 在 `extra_requirements(extra)` 为空时返回 `(f\"ipclick[{extra}]=={__version__}\",)`，并附一条 note「读不到 ipclick 的依赖元数据，回落到 …（需要该版本在索引上可获取）」（src/ipclick/web/installer.py:209-218），note 会作为任务输出第一行显示（installer.py:418-419）。文档把这条路描述成绝对不会走。",
+  "suggestion": "补一句「元数据读不出来时会回落到 `ipclick[extra]==<当前版本>`，页面会在任务输出里明说这一点——本地开发版走到这条路基本会失败，属于兜底而非常态」。"
+ },
+ {
+  "doc": "Troubleshooting.md",
+  "location": "第 12-23 行",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "IPClick 刻意把**四类**问题分开报，因为处理动作完全不同：（随后表格有五行：status_code == -1 / ValidationError / AdapterError / AuthenticationError / ConfigError）",
+  "reality": "表格是五行。src/ipclick/exceptions.py 实际导出的公共异常有 8 个：IPClickError、ConfigError、AdapterError、TransportError、ClientClosedError、AuthenticationError、RequestError、ValidationError（URLNotAllowedError 是 ValidationError 的子类）。",
+  "suggestion": "「四类」改「五类」；顺带值得提一句 `TransportError`（`d.get()` 会把它吞成 status -1，但 `d.download()`/`d.stream()`/`d.batch()` 会原样抛出，见 src/ipclick/sdk.py:399-403 与 428-443）——这正是排查时最容易踩的不对称。"
+ },
+ {
+  "doc": "Observability.md",
+  "location": "第 43-45 行「记什么，不记什么」",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "**记**：时间、请求 uuid、执行节点、适配器、方法、URL、状态码、耗时、响应体大小、重试次数、是否为转发请求、排队耗时、错误信息、是否流式。",
+  "reality": "14 个字段和 TraceRecord 完全对得上（src/ipclick/trace.py:57-70），但落盘时有截断：URL 只存前 512 字符（`_URL_MAX_LEN = 512`，trace.py:36，用在 trace.py:107），错误信息只存前 500 字符（trace.py:114）。内存缓冲里是完整的，只有 SQLite 那份被截。查长 URL（带一大串 query 的接口）时这个差异会让人以为记错了。",
+  "suggestion": "在这一节末尾加一句：「落盘时 URL 截到 512 字符、错误信息截到 500 字符；内存里那份是完整的」。"
+ },
+ {
+  "doc": "Observability.md",
+  "location": "第 10-19 行 `[TRACE]` 配置块",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "queue_size = 5000              # 写队列容量",
+  "reality": "这一项有下限 100，写小了会被静默改回默认值并打一条告警：`queue_size=_int(\"queue_size\", defaults.queue_size, 100)`，`_int` 在回落时 `log.warning(f\"[TRACE].{key} 不是 >= {minimum} 的整数，改用默认值 {default}\")`（src/ipclick/trace.py:159-175）。`memory_size` / `retention_days` 的下限是 0（trace.py:170、173）。",
+  "suggestion": "给 `queue_size` 注释加「最小 100，小于它会告警并回落到 5000」——这一页别处都在强调「静默」是最大的坑，这里正好是一条不静默的告警值得写下来。"
+ },
+ {
+  "doc": "Recipes.md",
+  "location": "第 133-141 行「下一个大文件（带断点续传）」",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "def progress(received: int, total: int) -> None:\n    pct = received / total * 100 if total else 0",
+  "reality": "`total` 可能是 **-1**，这个守卫挡不住。回调拿到的是 `expected`，即 `response.content_length`（src/ipclick/resume.py:159、165），而 proto 里明确写着 `int64 content_length = 7;  // -1 表示服务端也不知道总长度`（src/ipclick/dto/proto/task.proto:134）；resume.py 自己也到处用 `expected >= 0` 判有效（resume.py:190-193）。目标站点不给 Content-Length 时，这个示例会打印负百分比和负的总 MB 数。",
+  "suggestion": "守卫改成 `if total > 0 else`，并在总长未知时只显示已收字节，例如 `pct = received / total * 100 if total > 0 else -1`，再按 `pct < 0` 分支打印「已收 X MB / 总长未知」。"
+ },
+ {
+  "doc": "Recipes.md",
+  "location": "第 189-195 行「让请求从别的机器发出去」",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "d = create_client()          # [GENERAL].mode = \"cluster\" 时给集群客户端\nresp = d.get(\"https://example.com\")",
+  "reality": "这是全文唯一一个不关客户端的例子。`create_client()` 返回 `ClusterDownloader` 或 `Downloader`（src/ipclick/factory.py:51-66），两者都实现了 `close()` 与 `__enter__/__exit__`（src/ipclick/sdk.py:336-349），会持有 gRPC channel。别处的例子都规规矩矩用了 `with`。",
+  "suggestion": "改成 `with create_client() as d:`，与本页其余例子保持一致。"
+ },
+ {
+  "doc": "Recipes.md",
+  "location": "第 146-155 行「边下边处理，不落盘」",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "with Downloader() as d:\n    with d.stream(\"https://example.com/data.ndjson\") as s:\n        …handle(json.loads(line))",
+  "reality": "这段用了 `json` 和 `Downloader`，但代码块里没有任何 import——`json` 的 import 只出现在上面「抓一个 JS 渲染的页面」那个独立代码块里（Recipes.md:26）。本页开头写的是「按场景组织的**可直接抄的**代码」，而这一段抄下来就是 NameError。",
+  "suggestion": "补上 `import json` / `from ipclick import Downloader` 两行，或在页首统一声明「以下片段省略 import」。"
+ },
+ {
+  "doc": "Development.md",
+  "location": "第 18-20 行",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "**不能用 `--all-extras`。** `[camoufox]` 与 `[playwright]` 在 `[tool.uv].conflicts` 里声明为互斥（camoufox 钉着 `playwright<1.61`）",
+  "reality": "版本描述对得上（uv.lock 里 camoufox 那组解出 playwright 1.60.0，而 `[playwright]` extra 要 `>=1.62.0,<2.0.0`，pyproject.toml:44），但 `conflicts` 里是**两组**不是一组：`[{extra=\"camoufox\"},{extra=\"playwright\"}]` 和 `[{extra=\"linux\"},{extra=\"playwright\"}]`（pyproject.toml:66-69）。而 `win = [\"ipclick[drissionpage]\"]` / `linux = [\"ipclick[camoufox,patchright]\"]` 这两个聚合 extra 全文没提，pyproject 一共 provides 7 个 extras（uv.lock:886）。",
+  "suggestion": "补上第二组冲突，并顺带介绍 `win` / `linux` 两个按平台的聚合 extra——不然读者看到 `--extra linux --extra playwright` 也失败会不知道为什么。"
+ },
+ {
+  "doc": "Development.md",
+  "location": "第 107-148 行「项目结构」树",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "（树里）cluster/ 只列了 node/pool/balancer/forwarder/tokens；web/ 只列了 server/snapshot/pages/templates/editable",
+  "reality": "树里每个文件都带注释，读者会当成完整清单，但漏了不少实际存在且分量不轻的模块：cluster/ 还有 client.py、discovery.py、probe.py（「测试连接」两层探测就在这里）、status_page.py；web/ 还有 assets.py（876 行，CSS + 两段 JS + `csp()`，正是 Web-Console 安全那一节的实现）、auth.py、curl_parser.py、deploy.py、installer.py（组件安装的六条守则全在这）。",
+  "suggestion": "至少把 `web/assets.py`（样式与两段脚本、CSP 哈希的唯一来源）、`web/installer.py`（受限子进程安装）、`cluster/probe.py`（连通性 + 内部鉴权两层探测）补进树里——这三处都有 wiki 正文在引用它们的行为。"
+ },
+ {
+  "doc": "Development.md",
+  "location": "第 154-158 行",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "**`rpc/options.py` 是 keepalive 的唯一来源。**……现在服务端的下限由客户端间隔推导，改一处就够。",
+  "reality": "两个下限里只有一个是推导的：`MIN_PING_INTERVAL_WITHOUT_DATA_MS = KEEPALIVE_TIME_MS // 2`（src/ipclick/rpc/options.py:18）确实跟着客户端间隔走，而 `MIN_TIME_BETWEEN_PINGS_MS: Final = 10_000`（options.py:16）是写死的常量，改 `KEEPALIVE_TIME_MS` 不会带着它动。",
+  "suggestion": "改成「其中 `min_ping_interval_without_data` 由客户端 keepalive 间隔推导（取一半）；`min_time_between_pings` 仍是写死的 10 秒，它只要小于客户端间隔就安全」。"
+ },
+ {
+  "doc": "Development.md",
+  "location": "第 63-71 行 CI 表格",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "| `checks` | ……装齐可选 extras，好让 basedpyright 能解析它们的 import | …… | `docker` | 构建镜像并冒烟测试 |",
+  "reality": "`checks` 装的是 `--group lint --group proto` 加四个 extra（niquests/camoufox/patchright/drissionpage，.github/workflows/ci.yml:44-47）——刻意不含 playwright，正是上文说的互斥；「装齐」和前文「不能 --all-extras」放在一起容易读反。`docker` 做的事也比「构建镜像并冒烟测试」多：先建 `ENGINE=none` 的 slim 镜像快速验 Dockerfile（ci.yml:150-156），再建默认镜像，最后跑 `ipclick component list` 断言输出里 patchright 是「就绪」以确认浏览器本体真被打进去且非 root 读得到（ci.yml:172-180）。",
+  "suggestion": "`checks` 一栏写「装 lint/proto 两组 + 四个可选 extra（不含 playwright，与 camoufox 互斥）」；`docker` 一栏补上「先建 slim 镜像快速失败，再建默认镜像并断言 `component list` 里渲染引擎显示『就绪』」。"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 210-221 行「集群状态页」整节的 TOML",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "```toml\\n[CLUSTER.status_page]\\nenabled = false\\nport = 9529\\nhost = \"127.0.0.1\"\\n```",
+  "reality": "这个配置节**不存在**，写了完全没有效果。src/ipclick/configs/default_config.toml:127-142 明确写着「这里**刻意没有** [CLUSTER.status_page] 这一节 …… 0.5.0 之前它有 enabled / port / host 三个键，但全项目没有任何一处读它们」。状态页只是库 API：src/ipclick/cluster/status_page.py:203 `def start(self, port: int, host: str = \"127.0.0.1\") -> bool`，port 是必填位置参数、没有 9529 这个默认值。src/ipclick/cluster/node.py:236-250 的 _KNOWN_KEYS 里也没有 status_page，它只会被丢进 extra。Web-Console.md:454 已改对了（「代码里 StatusPageServer(...).start()，**没有配置节**」），本页还是旧的。",
+  "suggestion": "把 TOML 块换成代码块，并说清「为什么没有开关」：\n```python\nfrom ipclick.cluster import ClusterDownloader\nfrom ipclick.cluster.status_page import StatusPageServer\n\nwith ClusterDownloader() as d:\n    StatusPageServer(d.snapshot).start(9529)   # 第二个参数是 host，默认只监听 127.0.0.1\n```\n再补一句取舍：0.5.0 之前确实有 `[CLUSTER.status_page]` 三个键，但没有一处代码读它们——一个开了没反应的开关比没有这个开关更糟，所以整节删掉、只留库 API。`port` 必填（没有默认 9529），`host` 默认 `127.0.0.1`：它会暴露内网节点地址与拓扑。"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 192-208 行「### K8s」示例",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "`forward = \"on\"` + `[CLUSTER.discovery] mode = \"dns\"`（示例里没有任何静态 `nodes`）",
+  "reality": "这份配置下服务端转发**静默不生效**。src/ipclick/cluster/node.py:176-179：`forwarding_enabled` = `self.forward == \"on\" and bool(self.nodes)`，而 nodes 只来自静态 `[CLUSTER].nodes`（node.py:195-201），DNS 解析出来的节点不进这里。实测 `ClusterConfig.from_config({'forward':'on','discovery':{'mode':'dns',...}})` → `forwarding_enabled=False`。于是 src/ipclick/server.py:277-280 直接构造普通 `TaskService`，压根不走转发。即使 nodes 非空，转发用的池也是 src/ipclick/cluster/forwarder.py:77 `NodePool(self.cluster, tls=...)`——discovery=None，落到 src/ipclick/cluster/pool.py:35 的 `StaticDiscovery(config.nodes)`，永远不会重解析 DNS。DNS 发现只对客户端（client.py:40-47）和 Web 观测 / 限流分片（server.py:159-166、400-419）生效。",
+  "suggestion": "把 K8s 示例改成客户端分发形态（这也是它本来该有的样子）：Pod 里的服务端不配 `forward`，`[CLUSTER.discovery]` 写在**调用方**那一侧，由 `ClusterDownloader` 解析 headless Service 直连每个 Pod。并加一句坑：服务端转发只读静态 `[CLUSTER].nodes`，`forward = \"on\"` 碰上纯 DNS 发现会**静默退化成本地执行**（`forwarding_enabled` 要求 nodes 非空），日志里也不会有「服务端转发已启用」那一行——想在 K8s 里用转发就得把节点列表显式写出来，或者干脆用客户端分发。"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 112-126 行「## 节点发现」",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "「DNS 模式下扩缩容不用改配置，也不用重启——新 Pod 起来，下一轮解析就带上了。」",
+  "reality": "只有客户端分发形态成立。src/ipclick/cluster/client.py:40-47 显式把 discovery 传给 NodePool，所以 `ClusterDownloader` 会定期重解析；而服务端转发用的池在 src/ipclick/cluster/forwarder.py:77 创建时不传 discovery，src/ipclick/cluster/pool.py:35 回退成 `StaticDiscovery(config.nodes)`。src/ipclick/cluster/pool.py:152-155（`replace`）也印证了这个分工：「节点来自 DNS 发现，本次只更新策略与阈值，不改节点列表」。",
+  "suggestion": "在两种模式的说明后面加一行边界：「**`dns` 只对客户端分发生效。** 服务端转发的节点池是从静态 `nodes` 建的，不会重解析域名——DNS 发现在服务端只用于 Web 管理端的节点观测和限流分片。」顺便说明 DNS 模式下节点 id 是解析出来的 `host:port`（discovery.py:108），不是你能自己命名的。"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 136-141 行「健康检查与故障转移」列表最后一条",
+  "kind": "missing",
+  "severity": "high",
+  "claim": "「一次请求最多换 `max_failover` 个节点」",
+  "reality": "只有**读方法**才会换节点。src/ipclick/cluster/forwarder.py:42 `_FAILOVER_SAFE_METHODS = frozenset({\"GET\", \"HEAD\", \"OPTIONS\"})`；forwarder.py:128-134：非幂等请求（POST/PUT/PATCH/DELETE）遇到节点故障时直接把下游状态透传给调用方并返回错误响应，日志是「为避免重复执行，不再换节点或本地兜底」。也就是说 `max_failover` 对 POST 完全不起作用。",
+  "suggestion": "把这条改成两句：「一次请求最多换 `max_failover` 个节点（`max_failover = 2` 意味着最多试 3 台，forwarder.py 里是 `max_failover + 1` 次尝试）。**但只有 `GET` / `HEAD` / `OPTIONS` 会换。** POST/PUT/PATCH/DELETE 在结果未知时既不换节点也不本地兜底，直接把错误返回给调用方——下游可能已经执行完了只是回复没赶上，重投一次就是重复下单。要让写请求也有冗余，得由调用方自己判断幂等性后重试。」"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 43-44 行「四条性质」第 3 条",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "「**入口自己也干活**（只要它在 `nodes` 里）。子节点全挂时入口会自己兜底，而不是让请求失败。」",
+  "reality": "只对读方法成立。src/ipclick/cluster/forwarder.py:128-134：非幂等请求碰上节点故障时走 `propagate_rpc_error` + 返回错误响应，不进入 forwarder.py:152-154 的本地兜底分支。另外 forwarder.py:145-150：入口自己不在 nodes 里（self_id 没识别出来）时，转发全失败会直接 `UNAVAILABLE`，也没有兜底。",
+  "suggestion": "改成：「**入口自己也干活**（只要它在 `nodes` 里，且 `self_id` 识别成功）。子节点全挂时入口会自己兜底——但仅限 `GET` / `HEAD` / `OPTIONS`，写请求宁可报错也不重投，见[故障转移](#健康检查与故障转移)。」"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 143-145 行「什么才算\"节点故障\"」",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "「只有 gRPC 的 `UNAVAILABLE`（连接压根没建起来）会把节点标记为不健康。`DEADLINE_EXCEEDED`、`INVALID_ARGUMENT` 这些**不会**」",
+  "reality": "把「摘除」和「换节点」混成一件事了。src/ipclick/cluster/forwarder.py:421-424 `should_mark_unhealthy` 确实只认 `UNAVAILABLE`（这半句对）；但 forwarder.py:44-52 `_NODE_FAULT_CODES` = {UNAVAILABLE, DEADLINE_EXCEEDED, RESOURCE_EXHAUSTED, INTERNAL, UNKNOWN}，这五个都会触发**换节点重试**（forwarder.py:125-136）。`INVALID_ARGUMENT` 不在里面，属于 forwarder.py:137-139 那条路：原样透传给调用方，既不换节点也不摘除。",
+  "suggestion": "拆成两层写：「**摘除**（标记不健康、后续不再派活）只由 `UNAVAILABLE` 触发——连接压根没建起来。**换节点重试**的范围宽一些：`UNAVAILABLE`、`DEADLINE_EXCEEDED`、`RESOURCE_EXHAUSTED`、`INTERNAL`、`UNKNOWN` 都会换一台再试（受方法白名单约束）。`INVALID_ARGUMENT`、`PERMISSION_DENIED` 这类**原样透传给调用方**——参数写错、URL 被策略拒了，换台机器结果一样。这么分的理由：抓一个慢站点会把每台都打到 `DEADLINE_EXCEEDED`，如果超时也算摘除，一个慢站点就能把整个集群摘空。」"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 139 行",
+  "kind": "unclear",
+  "severity": "medium",
+  "claim": "「**连续** `failure_threshold` 次失败才摘除 …… 用连续计数而不是单次判定，是为了避免一次网络抖动就让流量反复横跳」",
+  "reality": "这个迟滞只管**探活**这条路。src/ipclick/cluster/node.py:118-137 `record_probe` 才走阈值；真实流量失败走的是 `mark_unhealthy`，**一次就摘**：src/ipclick/cluster/client.py:130-137（客户端分发下任何 `TransportError` 立刻 `mark_unhealthy`），src/ipclick/cluster/forwarder.py:125-127（转发下 `UNAVAILABLE` 立刻 `mark_unhealthy`）。node.py:146-152 的 `mark_unhealthy` 直接置状态，不看计数。",
+  "suggestion": "加一句边界：「注意这个迟滞只作用于后台探活。**真实请求失败是一次就摘**——客户端分发下任何传输错误、服务端转发下 `UNAVAILABLE`，都会立刻把那台标记为不健康，然后靠 `recovery_threshold` 次连续探活成功再加回。取舍是：探活是旁路，抖一下无所谓；真实请求失败说明这条路当下真的不通，让下一个请求继续踩上去没有意义。」"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 78-85 行「节点身份（`self_id`）」的解析顺序",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "「解析顺序：1. `[CLUSTER].self_id`  2. 环境变量 `IPCLICK_CLUSTER_SELF_ID` …… 3. 按 `[SERVER]` 的监听端口 + 本机地址自动识别」",
+  "reality": "1 和 2 的优先级写反了：环境变量**覆盖**配置文件。src/ipclick/config_loader/loader.py:23 把 `IPCLICK_CLUSTER_SELF_ID` 映射到 `(\"CLUSTER\", \"self_id\")`，loader.py:29-39 的 `_apply_env_overrides` 直接 `config.setdefault(section, {})[key] = value` 写覆盖。实测：文件里 `self_id = \"from-file\"`、环境变量 `=from-env`，加载结果是 `from-env`。src/ipclick/secrets.py:159 写的全局优先级也是「命令行 > 真实环境变量 > .env > 配置文件 > 默认值」。",
+  "suggestion": "把 1、2 互换，并点明这正是「多台机器共用一份配置」能成立的原因：「1. 环境变量 `IPCLICK_CLUSTER_SELF_ID` ← 多台共用一份配置时用这个，它会**盖掉**文件里的值；2. `[CLUSTER].self_id`；3. 按 `[SERVER]` 的监听端口 + 本机地址自动识别（forwarder.py 的 `resolve_self_id`）。」"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 84-85 行",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "「识别不出来会打警告，且**本节点只转发不执行任务**——这是安全的降级 …… 但会白白浪费一台机器的算力」",
+  "reality": "后果比「浪费算力」重：src/ipclick/cluster/forwarder.py:145-150，`self.cluster.node_by_id(self.self_id) is None` 时转发全部失败后不再本地兜底，直接给调用方 `UNAVAILABLE` + 「入口节点未加入执行池」。也就是说这台机器同时失去了「兜底」能力。另外 forwarder.py:360-364：显式写了 `self_id` 但它不在 nodes 里，也只是打一条 warning，本节点同样不参与轮询。",
+  "suggestion": "补上第二个后果：「除了浪费一台机器的算力，它还丢掉了兜底能力——子节点全挂时入口不会自己执行，而是直接返回 `UNAVAILABLE`（错误里会写「入口节点未加入执行池」）。另外 `self_id` 写了但不在 `nodes` 里也是同一个下场，只有一条 warning，别忽略。」"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 89-93 行「集群鉴权」的公式，以及第 187 行的部署示例",
+  "kind": "unclear",
+  "severity": "medium",
+  "claim": "「token = HMAC-SHA256(secret, \"ipclick-node:\" + node_id)」；示例里 `Downloader(host=\"10.0.0.1\", port=9528, token=\"<n1 的派生令牌>\")`",
+  "reality": "公式漏了后半截，照它算不出真正的令牌。src/ipclick/cluster/tokens.py:18-24：`base64.urlsafe_b64encode(mac.digest()[:24]).decode().rstrip(\"=\")`——取前 24 字节再 base64url、去掉补齐符，结果是 32 个字符（实测 `derive_token('s3cret','n1')` = `aYkO158AlBvkrE3tj7cSMExnA71dptV9`）。而且全项目没有任何 CLI 能打印它（`derive_token` 只在 tokens.py 内部和 probe/forwarder/client 里被调用），所以「<n1 的派生令牌>」这个占位符读者填不出来。",
+  "suggestion": "把公式补全，并给一条能直接跑的命令：\n```\ntoken = base64url(HMAC-SHA256(secret, \"ipclick-node:\" + node_id)[:24])   # 去掉 = 补齐，32 个字符\n```\n```bash\npython -c \"from ipclick.cluster.tokens import derive_token; print(derive_token('<secret>','n1'))\"\n```\n再点一句：多数情况下你不需要手算——`ClusterDownloader` 会自己为每个节点派生（client.py:87）；只有用普通 `Downloader` 直连某台转发入口时才要手动填这一串。"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 54-70 行「## 配置」的 `[CLUSTER]` 清单",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "清单里列了 forward / self_id / forward_timeout / load_balancer / 阈值 / probe / max_failover / nodes，没有 `allow_remote_install`",
+  "reality": "`[CLUSTER].allow_remote_install` 是这一节里唯一的授权类开关，默认 false：src/ipclick/configs/default_config.toml:88-94，src/ipclick/services/components.py:49-52（`enabled` 读的就是它）、components.py:26-30（关着时 `Component` RPC 直接 `PERMISSION_DENIED`，提示「它等于\"能调本节点的人可以在本机跑 pip\"，所以默认是关的」）。它决定了主控能不能替子节点装/卸可选组件、下浏览器本体。",
+  "suggestion": "在 `[CLUSTER]` 清单里加上 `allow_remote_install = false   # 允许主控远程装/卸本机的可选组件`，并在正文补一小段取舍：集群里逐台 SSH 上去装适配器很烦，子节点上打开这一项就能由主控代劳；代价是「能调本节点 gRPC 的人可以在本机跑 pip」（包名走白名单常量，只有 IPClick 自己声明的那五个 extras），所以默认关、且必须由那台机器的主人自己按下。关着时子节点会回 `PERMISSION_DENIED` 并说明该改哪一项。"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 8-20 行「客户端分发」与第 136-141 行「故障转移」",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "「✅ 故障转移在客户端做，最快」；故障转移一节只提了 `max_failover`",
+  "reality": "客户端分发的两个粒度限制没写：src/ipclick/cluster/client.py:167-173 `batch()`——「将一批任务固定派发到同一健康节点」，整批走一次 `_with_failover`，中途换节点会把整批重发；client.py:163-165 `stream()`——「流开始后的中断不会跨节点续传」，只有**建流**这一步受故障转移保护。",
+  "suggestion": "在客户端分发那节的限制里补两条：「❌ 批量是**整批打给同一台**——`batch()` 一次挑一个节点，故障转移的粒度是整批而不是单个任务，所以别用一个巨型批次去追求分散；❌ 流式只有**建流**会转移——流开始后断掉不会跨节点续传，要断点续传用 `ipclick.resume.download_to_file`。」"
+ },
+ {
+  "doc": "Cluster.md",
+  "location": "第 289 行 `UNIMPLEMENTED` 那一行",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "「`UNIMPLEMENTED` | **鉴权是通的**，只是对端还是 0.3（那个版本没有 Ping）」",
+  "reality": "代码给出的版本界限是 0.4：src/ipclick/cluster/probe.py:180「连得上、鉴权也通过，但对方版本低于 0.4（没有 Ping 接口），拿不到它的详细信息」。Web-Console.md:346-347 已经改成不点版本号的写法。",
+  "suggestion": "改成「只是对端版本低于 0.4（那之前没有 `Ping`）」，与页面里实际弹出的那句话对齐；或者干脆照 Web-Console 的写法只说「对方不认识这个方法」，免得版本号将来又漂。"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 15-49 行「1. SSRF 防护」整节",
+  "kind": "missing",
+  "severity": "high",
+  "claim": "整节只讲了对**请求 URL** 的三道检查（scheme / 元数据 / 内网），并说「**在发出去之前**就被拦掉」",
+  "reality": "准入只在入口检一次，**重定向目标不复检**。src/ipclick/services/task_service.py:194 `validate_url(request.url, self.url_policy)` 是唯一一次调用（全项目 grep 只有这一处业务调用），之后适配器带着 `allow_redirects=True` 默认值去请求（task_service.py:291-294、curl_cffi_adapter.py:157、niquests_adapter.py:169），各适配器都没有重定向钩子。于是一个公网 URL 302 到 `http://169.254.169.254/` 就绕过了整套策略。",
+  "suggestion": "在本节末尾加一条明确的坑：「**准入只检你传进来的那个 URL，重定向目标不复检。** 目标站点回 302 指向 `169.254.169.254` 或内网地址时，适配器会跟着跳过去（`allow_redirects` 默认 true）。真正不可信的调用方面前，`block_private_networks = true` 只是必要条件不是充分条件——要么对这类请求显式传 `allow_redirects=False` 自己逐跳校验，要么把服务端放进一个出网受限的网络命名空间/安全组里，让内网地址在网络层就不可达。」"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 246-247 行「生产环境清单」结尾",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "```toml\\n[CLUSTER.status_page]\\nhost = \"127.0.0.1\"\\n```",
+  "reality": "这个配置节不存在，写进 ipclick.toml 不会有任何效果——src/ipclick/configs/default_config.toml:127-142 说明它在 0.5.0 已整节删除（当时那三个键没有任何一处代码读）。状态页只能在代码里起：src/ipclick/cluster/status_page.py:203 `start(self, port: int, host: str = \"127.0.0.1\")`，默认就只监听本机。",
+  "suggestion": "从清单里删掉这两行，改成一句提醒放在清单下方：「集群状态页没有配置节，是库 API（`StatusPageServer(...).start(port)`），默认只监听 `127.0.0.1`——自己起它的时候别把 host 改成 `0.0.0.0`，它会把内网节点地址和拓扑整份吐出来。」"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 48-49 行",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "「不在白名单里的协议会得到 `ValidationError`，**在发出去之前**就被拦掉。」",
+  "reality": "抛的是 `URLNotAllowedError`（它继承 `ValidationError`，src/ipclick/exceptions.py:36-37，所以不算全错，但异常名不对）：src/ipclick/utils/url_util.py:105-107。更要紧的是客户端那一侧的表现现在有确定答案：服务端把它映射成 `PERMISSION_DENIED`（src/ipclick/services/errors.py:53），SDK 再还原成 `URLNotAllowedError`（src/ipclick/sdk.py:237-243）——注释写明「不还原的话会被 request() 吞成 status_code == -1，看起来和\"目标站点连不上\"一模一样」。Troubleshooting.md:94 也已经用 `URLNotAllowedError` 做标题。",
+  "suggestion": "把异常名改准，并把「拒绝在调用方长什么样」补上：「不在白名单里的协议会得到 `URLNotAllowedError`（`ValidationError` 的子类），在发出去之前就被拦掉。**SSRF 拒绝在客户端是抛异常，不是返回错误响应**：服务端回 `PERMISSION_DENIED`，SDK 还原成 `URLNotAllowedError` 抛出来——`d.get()` 只会把 `TransportError` 吞成 `status_code == -1`，这一类不吞。所以它和\"目标站点连不上\"能一眼分开：一个要改 `[SECURITY]` 策略，一个要查网络。」"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 37-41 行 `allowlist` 示例",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "```toml\\nblock_private_networks = true\\nallowlist = [\"10.0.0.5\", \"internal-api.corp\"]   # 确实要放行的\\n```",
+  "reality": "allowlist 是**URL 主机名的精确字符串匹配**，且优先于所有其他检查：src/ipclick/utils/url_util.py:117-119 `if host.lower() in policy.allowlist: return`（注释：白名单代表明确授权，必须先于元数据和内网地址检查）。不支持 CIDR、不支持通配符——实测 `allowlist=['10.0.0.0/8','*.corp']` 时 `http://10.1.2.3/` 和 `http://sub.corp/` 仍然被拒。也不看解析后的 IP：写 `internal-api.corp` 放行的是这个名字，不是它指向的地址。",
+  "suggestion": "在示例下面加一句约束：「匹配规则是**主机名精确相等**（小写化后比字符串），不认 CIDR、也不认 `*.corp` 这种通配——`10.0.0.0/8` 只会放行字面量为 `10.0.0.0/8` 的主机，等于什么都没放行，而且不会报错。要放行一个网段就把里面确实要用的地址逐个列出来。另外它比元数据、内网检查**先**判定，所以往 allowlist 里写 `169.254.169.254` 就等于把元数据防护对这个地址关掉了。」"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 25-45 行 `block_metadata_endpoints` / `block_private_networks` 两小节",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "两节只说了「拦截什么」，没写这两个开关打开后对 DNS 解析失败的处理",
+  "reality": "任一开关打开时，解析不出地址就**直接拒绝**（fail-closed）：src/ipclick/utils/url_util.py:121-127，注释「安全开关开启时不能因 DNS 临时失败而跳过检查」，报错是「无法解析主机 'x'，为避免绕过 SSRF 准入已拒绝请求」。实测 `block_private_networks=true` 下访问一个不存在的域名，得到的就是 `URLNotAllowedError` 而不是普通的连接失败。另外拦的元数据地址是三个具体值：url_util.py:15-21 = `169.254.169.254`、`100.100.100.200`（阿里云）、`fd00:ec2::254`（AWS IPv6）。",
+  "suggestion": "在这两节后面补一段：「**打开任一开关后，解析不出的域名会被直接拒绝**（报「无法解析主机 …，为避免绕过 SSRF 准入已拒绝请求」），而不是放过去让适配器再试——否则 DNS 抖一下就能绕过准入。副作用是：内网 DNS 不可达时，报错会是 `URLNotAllowedError` 而不是超时，别去查目标站点。元数据名单是三个字面地址（`169.254.169.254`、阿里云 `100.100.100.200`、AWS IPv6 `fd00:ec2::254`），并且 `block_private_networks` 覆盖 link-local，开了它等于连带覆盖这三个。」"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 202 行「Web 管理端」要点列表",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "「- CSRF、`HttpOnly` + `SameSite=Strict`、登录限速」",
+  "reality": "限速的具体数值本页和 Web-Console.md 都没有：src/ipclick/web/auth.py:18-19 `MAX_FAILED_ATTEMPTS = 5`、`LOCKOUT_WINDOW = 300.0`；auth.py:144-158：300 秒滑动窗口内累计 5 次失败即锁定该来源 300 秒，并且是「从触发阈值的最近一次失败开始算完整锁定期」；auth.py:160-163 登录成功清零。会话 TTL 是 12 小时（auth.py:16 `DEFAULT_SESSION_TTL = 12 * 3600`），凭据比对用 `hmac.compare_digest`（auth.py:52-56）。",
+  "suggestion": "把数值写出来：「- CSRF、`HttpOnly` + `SameSite=Strict`、会话 12 小时过期；**登录限速是 300 秒窗口内 5 次失败锁 300 秒**（按来源锁，登录成功即清零）。这套数值不可配——能配就意味着能被调成形同虚设。」"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 63-80 行「2. 鉴权」",
+  "kind": "missing",
+  "severity": "low",
+  "claim": "整节只讲了令牌怎么配、留空会告警",
+  "reality": "令牌比对是常量时间且**刻意不提前退出**：src/ipclick/auth.py:75-85 `token_matches` 用 `hmac.compare_digest` 逐个比完所有有效令牌，注释「不在首个命中处提前退出，使多令牌轮换时的比较路径保持稳定」；Web 端凭据同理（web/auth.py:52-56）。这正是本页「讲取舍」的调子该收录的一条，尤其它和上面「令牌轮换」写数组那节直接相关。",
+  "suggestion": "在「令牌轮换」小节后加一句：「比对本身是常量时间（`hmac.compare_digest`），而且配了多个令牌时**不会在第一个命中处提前返回**——否则\"命中的是数组里第几个\"会从耗时里漏出来。所以轮换期并存两三个令牌不会带来时序侧信道，代价只是每次多比几次。」"
+ },
+ {
+  "doc": "Security.md",
+  "location": "第 175 行",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "「`ipclick init` 生成的 `.env` 是 600 权限，并自动追加到 `.gitignore`。」",
+  "reality": "只在**已有** `.gitignore` 时才追加：src/ipclick/cli/main.py:110-118——`if gitignore.exists()` 才写入 `.env` 一行，否则走 else 分支只往 stderr 打「提示：本目录没有 .gitignore —— 请务必确保 .env 不会被提交」，**不会新建**。600 权限那半句对（main.py:104-108），但只在 POSIX 上有意义。",
+  "suggestion": "改成：「`ipclick init` 生成的 `.env` 是 600 权限（POSIX），并且**在已有 `.gitignore` 时**把 `.env` 追加进去；目录里没有 `.gitignore` 的话它只打一条提示、不会替你新建——这时得自己确认 `.env` 不会被提交。」"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 10 行",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "「gRPC 的 `maximum_concurrent_rpcs` 设为它的两倍，超出的请求排队而不是无限堆积」",
+  "reality": "是 **8 倍**。src/ipclick/server_settings.py:22 `RPCS_PER_WORKER = 8`，:69-72 `concurrent_rpcs` = `max_concurrent_rpcs or max_workers * RPCS_PER_WORKER`（实测默认 `max_workers=100` → 800）。「×2」是 0.5.0 之前被修掉的旧行为，src/ipclick/configs/default_config.toml:177-184 记着它的后果：「0.5.0 之前它被写死成 max_workers * 2，于是默认配置下只要客户端并发超过 200 就会收到 RST_STREAM(REFUSED_STREAM) …… 实测 500 并发时成功率掉到 68.7%，而那时服务端 CPU 只用了 1.45 个核」。",
+  "suggestion": "改成：「gRPC 的准入上限 `maximum_concurrent_rpcs` 默认取它的 **8 倍**（默认配置下 100 × 8 = 800），对应配置项是 `[SERVER].max_concurrent_rpcs = 0`（0 = 派生）。这一项决定\"队能排多长\"，和 `max_workers`（\"同时能干多少活\"）是两件事。」并把旧行为作为坑保留：0.5.0 之前写死 ×2，默认配置下客户端并发一过 200 就吃 `RST_STREAM(REFUSED_STREAM)`，SDK 按 `UNAVAILABLE` 重试两次仍被拒，实测 500 并发成功率 68.7%——那时 CPU 只用了 1.45 个核，不是忙不过来，是自己把门关上了。"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 8-9 行，以及第 211-212 行",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "「`SendBatch` 的并发度上限 —— 批量**不会**再开一个自己的池」；「并发度受 `max_workers` 约束，且**不会**为批量另开一个池」",
+  "reality": "`SendBatch` **有**自己的线程池，只是容量同样取 `max_workers`。src/ipclick/services/task_service.py:489-499 `_batch_pool()` 惰性创建 `ThreadPoolExecutor(max_workers=self._batch_concurrency, thread_name_prefix=\"ipclick-batch\")`；:110 `self._batch_concurrency = ServerSettings.from_config(...).max_workers`。它和 gRPC 自己的 handler 线程池（server.py:299 `futures.ThreadPoolExecutor(max_workers=...)`）是两个池。本页第 219-220 行「**线程池改为共用**」说的才是对的——共用指的是「服务级一个池、跨批量调用复用」，不是「不开池」。",
+  "suggestion": "两处都改成同一句准确表述：「`SendBatch` 走的是一个**服务级的专用线程池**（`ipclick-batch`），容量同样取 `max_workers`——所以总并发仍然被 `max_workers` 这一个数字圈住，不会变成 `max_workers × 并发批量数`。」并保留背压那点：批量提交到 `in_flight >= max_workers` 就先取一个结果再继续（task_service.py:465-470），因为 `ThreadPoolExecutor` 的内部队列无界，不施加背压的话超长客户端流会把全部任务和请求体堆进内存。"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 115-116 行（以及第 109 行的示例）",
+  "kind": "stale",
+  "severity": "high",
+  "claim": "「**`wait_until = \"networkidle\"` 是最大的隐形开销**。页面有 WebSocket、SSE 或定时轮询时网络永远不会静默，每个请求都会耗满 `page_load` 才返回。」",
+  "reality": "这个坑已经被兜住了，而且 networkidle 是**默认值**。src/ipclick/adapters/browser_settings.py:55 `wait_until: str = \"networkidle\"`；src/ipclick/adapters/browser_adapter.py:50-51 导航时先按 `load` 完成（`_goto_state`），:54-64 再用 `[BROWSER.timeout].settle`（默认 5 秒，browser_settings.py:53）去等 networkidle，等不到只打一条 warning 并按 load 时的内容返回。所以长连接页面最坏多花 5 秒，不会耗满 `page_load`（默认 30 秒）。default_config.toml:372-381 与已修订的 Browser-Rendering.md:87-91 都是这个说法。",
+  "suggestion": "整条改写：「**`wait_until` 是最影响耗时的一项，默认是 `networkidle`。** 它的经典风险（长连接页面永远等不到静默）已经兜住了：先按 `load` 完成导航，再用 `[BROWSER.timeout].settle`（默认 5 秒）额外等网络空闲，等不到只 warning 并按 load 时的内容返回。所以 WebSocket / SSE / 轮询页面最坏多花 5 秒。想省掉这几秒：`settle = 0`，或 `wait_until = \"load\"`——但要知道代价，`load` 之后才由 JS 填进来的内容会被**静默丢掉**（响应仍是 200、DOM 也完整，只是少一块）。」示例块里的 `wait_until = \"load\"` 也要加注释说明这是在改默认值、且是拿完整性换延迟。"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 99-100 行（以及第 90 行表格的第三行）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "「3. **永久性导航错误照样重试** —— `ERR_NAME_NOT_RESOLVED`、`ERR_CONNECTION_REFUSED` 重试三次还是同样结果，白白多花 16 秒。」表格里写「永久性导航错误（域名不存在等）| **0.2 s**」",
+  "reality": "举的两个例子恰好**不在**永久错误名单里。src/ipclick/adapters/base.py:56-62 `_PERMANENT_NAV_ERRORS` = `ERR_UNSAFE_PORT`、`ERR_UNKNOWN_URL_SCHEME`、`ERR_INVALID_URL`、`ERR_DISALLOWED_URL_SCHEME`、`ERR_BLOCKED_BY_CLIENT`；base.py:65-70 只有命中这五个才转成 `ValidationError` 从而不重试（browser_adapter.py:241 调用点）。DNS 失败和连接被拒可能是暂时的，照常重试。已修订的 Browser-Rendering.md:185-189 明确写了这一点并特意提醒这两个「**不在**这个名单里」。",
+  "suggestion": "把名单换成真的那五个，并保留对照：「3. **永久性导航错误不再重试** —— `ERR_UNSAFE_PORT`、`ERR_INVALID_URL`、`ERR_UNKNOWN_URL_SCHEME`、`ERR_DISALLOWED_URL_SCHEME`、`ERR_BLOCKED_BY_CLIENT`，都是\"这个 URL 本身就不该访问\"，重试三次还是同样结果，白花 16 秒。注意 `ERR_NAME_NOT_RESOLVED`、`ERR_CONNECTION_REFUSED` **不在**名单里——DNS 和连接失败可能是暂时的，照常重试。」表格第三行的括注也改成「（非法 URL / 被禁协议等）」，和 Browser-Rendering.md 一致。"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 46-54 行「### 集群下的限流」",
+  "kind": "stale",
+  "severity": "high",
+  "claim": "「客户端分发模式下每台各算各的，实际总量是 `节点数 × 限额`。需要全局精确控制就用转发模式。」",
+  "reality": "客户端分发下 **QPS 会按存活节点数自动均分**，不再是简单的 N 倍。src/ipclick/server.py:399-419 `_wire_rate_sharding`：非转发模式且 `per_host_qps > 0` 且配了 nodes 时，把 `limiter.set_cluster_size` 挂到节点池的健康回调上；src/ipclick/limiter.py:126-138 + :299-303 `cluster_share(qps, live_nodes) = qps / live_nodes`，日志是「集群限流分片：X QPS / N 个存活节点 = 本节点 Y QPS」。default_config.toml:309-317 记着这是 0.7.0 起的行为和它的代价（负载不均时浪费额度）。另外两点本页完全没提：分片只作用于 `per_host_qps`，`per_host_max_concurrent` 不分片；以及 default_config.toml:319-321——`[SERVER].processes > 1` 时每个进程各算各的，实际速率是 `processes × per_host_qps`，同机进程间没有分片机制。",
+  "suggestion": "按三种形态重写这一节：「单机——精确，就一个进程在算。`forward = \"on\"`——精确，所有任务都从入口进来，在那一台上算就是全局的，**要精确限流这是最省事的形态**。`forward = \"off\"`——会**按存活节点数自动均分**（0.7.0 起，份额随健康探测变化，一台挂了幸存者立刻分到更多，不需要协调者）；代价是负载不均时浪费额度：四台三台闲着，忙的那台仍只能用 1/4。两条边界要记住：分片只管 `per_host_qps`，`per_host_max_concurrent` 仍是每台各算各的；`[SERVER].processes > 1` 时进程之间**没有**分片，实际速率是 `processes × per_host_qps`，要精确就自己除以进程数。」"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 155-162 行「超时怎么算」",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "「默认值（timeout=300、max_attempts=3、initial=1、exponent=2）下最坏约 `300 × 4 + (1 + 2 + 4) = 1207` 秒。**客户端的 deadline 要留够，否则会在服务端还在重试时就先超时。**」",
+  "reality": "用 SDK 时这两句都不成立。`DownloadTask.timeout` 默认是 **60**（src/ipclick/dto/models.py:128-129），并且 `to_protobuf` 总是把它写进 `timeout_seconds`（models.py:246-247），服务端只在客户端没给这个字段时才回退 `[DOWNLOADER].download_timeout = 300`（task_service.py:278-282，default_config.toml:256-258 也写明「这些是\"请求未显式传参时\"的默认值」）。所以 SDK 默认最坏约 `60 × 4 + 7 ≈ 247` 秒。deadline 也是自动算的：src/ipclick/sdk.py:36 `_RPC_TIMEOUT_MARGIN = 30.0`、:304 `task.timeout * (task.max_retries + 1) + 30`，实测默认 270 秒。已修订的 API-Reference.md:76 也写的是 `timeout: float = 60`。",
+  "suggestion": "把两组默认值分开写：「**SDK 侧**默认 `timeout=60`、`max_retries=3`，最坏约 `60 × 4 + (1+2+4) ≈ 247` 秒；客户端 deadline 由 SDK 自己按 `timeout × (max_retries+1) + 30s` 算好（默认 270 秒），不用手动留余量——你调大 `timeout`，deadline 会跟着涨。**服务端侧** `[DOWNLOADER].download_timeout = 300` 只在请求没显式传 `timeout` 时才生效（自己写 gRPC 客户端、不填 `timeout_seconds` 就是这一档，最坏约 1207 秒——这时 deadline 得自己算）。」另外退避带 ±20% 抖动（retry.py:25、113），公式前面加个「约」更准。"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 3-14 行「## 服务端并发模型」",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "整节只讲 `max_workers` 一项，末尾（第 144-146 行）也只说「上千个就要考虑改成多进程部署」",
+  "reality": "`[SERVER]` 里跟性能直接相关的另外三项一个都没提，而 default_config.toml 把最关键的结论写在那里：processes（default_config.toml:157-176——「**GIL 才是吞吐天花板**。实测 16 核机器上单进程只能用出 1.45 个核，`max_workers` 从 32 调到 256 对吞吐没有任何影响（279.8 / 277.9 QPS，差异在噪声内）；起 4 个进程实测吞吐从 313 QPS 涨到 663 QPS」，0 = 按 CPU 核数自动、上限 8，见 server_settings.py:26、127-136，仅 Unix 可用、Windows 上降级为单进程）；max_concurrent_streams（default_config.toml:186-190 + server_settings.py:74-77——0 = 跟随 `max_concurrent_rpcs` 且不低于 100，「SDK 一个 Downloader 一条 channel，所以这个值直接就是单个客户端的并发天花板」）；async_mode（default_config.toml:192-207，实验性，curl_cffi 实测 524 → 1361 QPS）；以及 `[SERVER].compression`（默认 gzip，default_config.toml:216-219）。",
+  "suggestion": "在本节后面补一小节「加线程解决不了 GIL」：一请求一线程是 CPython 进程，`max_workers` 只决定\"能同时挂多少活\"，多核要靠 `[SERVER].processes`（1 = 单进程默认；0 = 按核数自动、上限 8；仅 Unix，Windows 上会 warning 并降级）。给出那两组实测数字（单进程只用出 1.45 核、32→256 线程无差异；4 进程 313 → 663 QPS），再点一句每进程各有一份适配器与连接池、内存按进程数线性增长、Web 管理端只在 0 号进程里起。另外补 `max_concurrent_streams`（0 = 跟随 rpcs、不低于 100；一个 `Downloader` 就一条连接，所以这个值就是单客户端天花板）和 `async_mode`（实验性，默认关的两条理由）。"
+ },
+ {
+  "doc": "Performance.md",
+  "location": "第 119-136 行「### 内存」",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "「≤4 GB 内存的机器上用 camoufox 请把 `max_pages` 设成 1~2」——只给了手动建议，没有 `max_pages = 0` 这条路",
+  "reality": "`max_pages = 0` 会按可用内存自动推导，规则很具体：src/ipclick/adapters/browser_settings.py:127-137（`ENGINE_PAGE_BUDGET_MB` camoufox 400 / playwright·patchright·drissionpage 250、`DEFAULT_PAGE_BUDGET_MB = 300`、`MEMORY_HEADROOM_MB = 1024`、`MAX_AUTO_PAGES = 16`）、:183-197（`resolve_max_pages` = `max(1, min((可用内存-1024)//单页预算, cpu_count, 16))`）、:140-180（容器里**优先读 cgroup 限额**，不看 /proc/meminfo）。默认保持 4 而不是 0 是刻意的：default_config.toml:400-401「自动推导会因机器而异，静默改变既有部署的行为不合适」。`ipclick config-info` 会显示 `N（auto）`（browser_settings.py:200-203）。",
+  "suggestion": "在这一节加一段：「不想自己算就写 `max_pages = 0`：按**可用内存**推导——单页预算按引擎分（camoufox 400 MB、Chromium 系 250 MB），给系统留 1 GB 余量，再用 CPU 核数和硬上限 16 封顶，至少 1。容器里优先读 cgroup 限额而不是 `/proc/meminfo`（后者报的是宿主机内存，照它推导会在 512 MB 的容器里开十几个页面然后被 OOM killer 杀掉，现象只是\"容器莫名其妙重启\"）。默认仍是 4 而不是 0，因为自动推导会因机器而异，静默改变既有部署的行为不合适。`ipclick config-info` 里这一项会显示成 `2（auto）` 之类，能直接看出推导结果。」"
+ },
+ {
+  "doc": "README.md",
+  "location": "🚧 已知限制 · 最后一条（README.md:539）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "**请求之间不共享 cookie jar**，每次请求相互独立",
+  "reality": "默认适配器恰好相反，而且是共享得不受控。TaskService 进程级缓存适配器实例（src/ipclick/services/task_service.py:103、150-157），CurlCffiAdapter 又按 (proxy, verify, impersonate) 缓存并复用 curl_cffi Session（src/ipclick/adapters/curl_cffi_adapter.py:68、163 `session = self._sessions.get((proxy, verify, impersonate))`），Session 自带 cookie jar，全项目没有任何一处清空它。实测（本地 server 连发两次 TaskService.Send）：req1 收到的 Cookie 头为空，req2 带上了 req1 的 `Set-Cookie`（cookie_seen=\"sid=abc123\"）。只有浏览器系是每请求独立 context（src/ipclick/adapters/browser_adapter.py:215），DrissionPage 会显式清 cookie（src/ipclick/adapters/drission_adapter.py:271）。",
+  "suggestion": "这一条要从「缺失的功能」改写成「现存的坑」，方向是反的：「- **cookie 按 session 复用，不按调用方隔离**。curl_cffi / niquests 适配器按 (代理, 证书校验, 指纹) 缓存 Session，同一组合的请求共用一个 cookie jar，缓存活到进程结束——A 的 `Set-Cookie` 会跟着 B 的请求发出去，链路记录里也看不出来。要隔离就换 proxy / impersonate 组合，或走浏览器适配器（每请求独立 context，DrissionPage 每次清 cookie）。目前没有「每次请求干净开始」这个开关。」"
+ },
+ {
+  "doc": "README.md",
+  "location": "🐳 Docker · 第三条命令（README.md:513）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "docker run -d -p 9528:9528 -p 9527:9527 --name ipclick ipclick:latest  # 再带上 Web 管理端",
+  "reality": "只发布端口起不来管理端，两道门都关着：镜像 CMD 是 `CMD [\"ipclick\", \"run\"]`（docker/Dockerfile:124），不带 `-w`；`[WEB].enabled` 默认 false（src/ipclick/configs/default_config.toml:440），而 `serve(web=None)` 不覆盖它（src/ipclick/server.py:88-89，`_start_web` 在 132-134 直接 return）。即便开了，`[WEB].host` 默认 127.0.0.1（default_config.toml:448、src/ipclick/web/server.py:70），容器里只听自己的回环，`-p` 映射照样打不通。实跑 `uv run ipclick config-info` 输出「Web port 9527 ← 浏览器打开这个（未启用，用 run -w 开）」。",
+  "suggestion": "把这一行换成真能用的形式，并顺手讲清为什么必须 0.0.0.0：\n```bash\n# 再带上 Web 管理端：容器里必须显式开，而且要听 0.0.0.0——\n# 默认只听 127.0.0.1，那是容器自己的回环，-p 映射进不去\ndocker run -d -p 9528:9528 -p 127.0.0.1:9527:9527 --name ipclick ipclick:latest \\\n  ipclick run -w --web-lan\n```\n再补一句坑：管理端是明文 HTTP，端口只绑宿主回环（`127.0.0.1:9527:9527`）最省事；真要对外，先配 `[SECURITY].auth_token`，因为「试一试」能代发任意请求。"
+ },
+ {
+  "doc": "README.md",
+  "location": "🤖 命令行 · 输出契约（README.md:363）",
+  "kind": "wrong",
+  "severity": "high",
+  "claim": "每个文档都带 `ok` 和 `exit_code`，和进程退出码一致。",
+  "reality": "只有 `fetch`、`status`、`node probe` 的成功路径和所有 `fail()` 失败路径带 `exit_code`（src/ipclick/cli/output.py:66、src/ipclick/cli/agent.py:283、384-385、719）。成功路径**没有**这个键的有：`trace list`（agent.py:540）、`node list`（agent.py:669-675）、`component list`（agent.py:756-761）、`config show`（agent.py:911）、`config get`（agent.py:938）、`skill show/install/path`（src/ipclick/cli/skill_cmd.py:25-34、56-65、73-76）。实跑确认：`ipclick component list --json` 顶层键为 ['ok','toolchain','components']，`node list --json` 为 ['ok','forward','self_id','load_balancer','count']，`config show -s SERVER --json` 为 ['ok','section','config']，`skill path --json` 为 ['ok','path','exists']——全无 exit_code。README 自己在 351-357 行推荐的六条命令里，四条都在这份名单上。",
+  "suggestion": "把契约收敛到代码真做到的那一半（Wiki 的 CLI 页就是这么写的）：「每个文档都带 `ok`。`fetch` / `status` / `node probe` 还额外带 `exit_code`，与进程退出码一致；其余命令请读进程退出码——`exit_code` 这个键不一定在，`jq -e .exit_code` 会空手而归。」如果想保留原来的强承诺，那就该改代码（在 `emit()` 里统一补 `exit_code`），而不是让 README 单方面许诺。"
+ },
+ {
+  "doc": "README.md",
+  "location": "🚀 快速开始 · 启动服务端（README.md:80-81）",
+  "kind": "wrong",
+  "severity": "medium",
+  "claim": "# 同一目录起第二个实例：gRPC 与 Web 两个端口都要岔开\nipclick run --port 9528 --web-port 9531 -w",
+  "reality": "9528 就是 gRPC 的默认端口（src/ipclick/ports.py:6 `DEFAULT_GRPC_PORT = 9528`、src/ipclick/configs/default_config.toml:147 `port = 9528`），这条命令只岔开了 Web 口，gRPC 口仍与第一个实例撞车，第二个实例会在绑定时失败——正好是这段注释想避免的事。",
+  "suggestion": "把两个端口都真的挪开，并把「同一目录」真正的麻烦一并说了（配置文件与链路库也按端口分）：\n```bash\n# 同一目录起第二个实例：gRPC 与 Web 两个端口都要岔开\nipclick run --port 9529 --web-port 9531 -w\n```\n「配置文件也按端口找：`ipclick init --port 9529` 生成 `ipclick-9529.toml`，`run --port 9529` 会优先读它（src/ipclick/config_loader/loader.py:42-47）。`[TRACE].sqlite_path` 里的 `{port}` 同理——两个实例写同一个库不报任何错，链路会静默混在一起。」"
+ },
+ {
+  "doc": "README.md",
+  "location": "🚀 快速开始 · 启动服务端（README.md:71-72）",
+  "kind": "unclear",
+  "severity": "medium",
+  "claim": "# 指定端口和地址\nipclick run --host 0.0.0.0 --port 9528",
+  "reality": "gRPC 端默认就是 `[::]`（src/ipclick/server_settings.py:18 `DEFAULT_HOST = \"[::]\"`、configs/default_config.toml:147，实跑 `ipclick config-info` 打「Server host:  [::]」），已经监听所有网卡；`--host 0.0.0.0` 不是「打开对外」而是把监听**收窄成只 IPv4**。真正默认只听本机的是 Web 端（default_config.toml:448 `host = \"127.0.0.1\"`）。editable.py:90 的字段提示也是这么解释的：「默认 [::] 监听全部网卡。填 127.0.0.1 就只有本机连得上」。README 全篇没写 gRPC 的默认监听地址，这个例子会让人以为对外必须加 0.0.0.0，而 `--port 9528` 又正好是默认值，整条命令等于什么都没改。",
+  "suggestion": "把默认值写出来，并把这个例子改成它真正的用途——收窄而不是放开：\n```bash\n# 换端口。gRPC 默认监听 [::]（所有网卡，v4/v6 都收），一般不用动 --host\nipclick run --port 9529\n\n# 只让本机连（--host 也能指定某张网卡；填 0.0.0.0 是「只收 IPv4」，不是「打开对外」）\nipclick run --host 127.0.0.1\n```\n并在下面那段端口说明里补一句坑：「两个默认值方向相反：gRPC 默认对外（`[::]`），Web 默认只听 `127.0.0.1`——别按一个记。」"
+ },
+ {
+  "doc": "README.md",
+  "location": "🚀 快速开始 · 吞吐上不去？（README.md:110-111，另见 90-92）",
+  "kind": "contradiction",
+  "severity": "medium",
+  "claim": "实测并发 100 时：单进程 196.6 → 331.1 QPS，四进程 → 544.6 QPS；1000 并发的成功率从 25.8%（异步客户端）回到 100%。",
+  "reality": "仓库里同一组结论用的是另一套数字，四份副本互不相同：src/ipclick/configs/default_config.toml:160「起 4 个进程实测吞吐从 313 QPS 涨到 663 QPS」、src/ipclick/web/editable.py:123「实测 1→4 进程吞吐 313→663 QPS」；成功率那条，editable.py:136 说 **500** 并发掉到 25.8%，而 default_config.toml:180 说 **500** 并发掉到 68.7%，README 又把 25.8% 挂在 **1000** 并发上。同段的「单进程只能用出 1.5 个核」在 default_config.toml:158 是 1.45 个核。读者对不上，也看不出哪份是最近一次压测。",
+  "suggestion": "认一份为准（配置注释离代码最近，适合当唯一事实来源），README 只引用不重述：「实测四进程比单进程吞吐翻一倍（313 → 663 QPS）；并发上限打开后，此前 500 并发掉到六成的成功率回到 100%——完整压测条件与曲线见 [性能与容量](https://github.com/yuanqimanong/IPClick/wiki/Performance)。」顺带把 editable.py:136 的 25.8% 与 default_config.toml:180 的 68.7% 统一掉，否则界面提示和配置注释还是各说一套。"
+ },
+ {
+  "doc": "README.md",
+  "location": "🚀 快速开始 · 吞吐上不去？（README.md:94-100）",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "要用满多核就起多个工作进程，靠 SO_REUSEPORT 共享同一个端口……processes = 4",
+  "reality": "多进程只在 Unix 上有效：`resolve_processes()` 在没有 `os.fork` 的平台打一条 warning 后**降级为单进程**（src/ipclick/server_settings.py:127-136），`multiprocess.fork()` 在 Windows 直接抛 ConfigError（src/ipclick/multiprocess.py:25-29），configs/default_config.toml:23-28 把「仅 Unix 可用」列为三个约束之首，另外两条是「Web 管理端只在 0 号进程里起」和「每个进程各有一份适配器与连接池，内存按进程数线性涨」。README 这段是全篇唯一的性能建议，却没写平台门禁——Windows 上照做只会得到一条 warning 和原来的吞吐（这正是 #12 那次修复的由来）。",
+  "suggestion": "在 toml 片段后补一段坑：「**仅 Unix**：多进程靠 `os.fork`，Windows 上填大于 1 不报错，只打一条 warning 然后按单进程跑（要在 Windows 上吃多核就起多个实例、各占一个端口）。另外两件事顺带记住：Web 管理端只在 0 号进程里起（它有会话和安装任务状态），每个进程各有一份适配器与连接池，内存大致按进程数线性涨。」"
+ },
+ {
+  "doc": "README.md",
+  "location": "🚀 快速开始 · 什么放哪儿（README.md:147）",
+  "kind": "missing",
+  "severity": "medium",
+  "claim": "`.env` 里只有这 6 项",
+  "reality": "这 6 项与 `secrets.SECRETS` 逐条对得上（src/ipclick/secrets.py:23-55，实跑 `ipclick -e env` 输出也是这六个），但 `.env` 认的不止 6 个：`load_dotenv()` 把文件里每一行都写进 `os.environ`（src/ipclick/config_loader/dotenv.py:109-128），随后 `ENV_OVERRIDES` 会读 `IPCLICK_HOST` / `IPCLICK_PORT` / `IPCLICK_MAX_WORKERS` / `IPCLICK_MODE` / `IPCLICK_LOG_LEVEL` / `IPCLICK_CLUSTER_SELF_ID`（src/ipclick/config_loader/loader.py:17-24、27-39）。随包生成的 `.env` 模板自己就写着这六个部署参数「同样支持，但那些不是机密，是给容器编排注入的，刻意不预置在这里——**见 README**」（src/ipclick/secrets.py:163-165），而 README 一个字都没提，这条指路是断的。",
+  "suggestion": "把这句改成「`.env` 里的**机密**只有这 6 项」，再补一句把断掉的指路接上：「另有六个**非机密**的部署参数也能走环境变量或 `.env`：`IPCLICK_HOST` / `IPCLICK_PORT` / `IPCLICK_MAX_WORKERS` / `IPCLICK_MODE` / `IPCLICK_LOG_LEVEL` / `IPCLICK_CLUSTER_SELF_ID`——它们是给容器编排注入的，模板里刻意不预置：`.env` 只放机密，混进普通配置项就会让人忘了它不该进版本库。」若不想在 README 展开，就把 secrets.py:163-165 的「见 README」改成指向 Wiki 的[命令行 · 环境变量]。"
+ },
+ {
+  "doc": "README.md",
+  "location": "🤖 命令行 · 开头（README.md:347）",
+  "kind": "wrong",
+  "severity": "low",
+  "claim": "除了部署用的 `init` / `run` / `health`，还有一组**结构化输出**的命令……全部支持 `-J/--json`。",
+  "reality": "部署那一组是**四条**：`init`、`run`、`health`、`config-info`（src/ipclick/cli/main.py:67、131、209、230），四条都没有 `--json`——`json_option` 只挂在 agent.py 与 skill_cmd.py 的命令上（src/ipclick/cli/output.py:27-36）。README 自己在 163-170 行反复推荐 `config-info`，这里却把它漏在名单外，读者容易把它算进「支持 --json」那一组。",
+  "suggestion": "改成「除了部署用的 `init` / `run` / `health` / `config-info`（这四条只给人看，没有 `--json`），还有一组**结构化输出**的命令……」"
+ },
+ {
+  "doc": "README.md",
+  "location": "🤖 命令行 · 响应体（README.md:379）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "`--json` 时 `body` 默认截断到 64 KiB，并给出 `body_truncated: true`",
+  "reality": "上限是 `DEFAULT_BODY_LIMIT = 64 * 1024`（src/ipclick/cli/output.py:24），但它量的是**字符数**不是字节：文本按 `decoded[:limit]` 截，提示语写「已截断到 65536 字符（共 N）」（src/ipclick/cli/agent.py:138-144），`--max-body` 的帮助也是「响应体的字符上限；0 = 不限制」（agent.py:165-171）。抓中文页面时 64K 字符约 190 KB 字节，差三倍；二进制则量的是 base64 之后的长度（agent.py:120-131）。",
+  "suggestion": "改成「`--json` 时 `body` 默认截到 **64K 字符**（不是字节——中文页面按字节算会大出两三倍），并给出 `body_truncated: true`；二进制量的是 base64 之后的长度。」"
+ },
+ {
+  "doc": "README.md",
+  "location": "文档索引表（README.md:14-29）与 🛠️ 开发（README.md:541-560）",
+  "kind": "broken-link",
+  "severity": "low",
+  "claim": "📚 **完整文档在 [Wiki](…)**（下接 14 行索引表）",
+  "reality": "表里 14 个链接的目标页全部存在，但 Wiki 实际有 16 个内容页：索引漏了 `Recipes`（示例集）与 `Development`（开发与发布），两者都在 Wiki 侧栏里（_Sidebar.md 的「开始」与「参考」两组）。README 的「🛠️ 开发」一节也没有指向 Development 页，于是这两页只能从侧栏偶遇。",
+  "suggestion": "索引表补两行：「| [示例集](https://github.com/yuanqimanong/IPClick/wiki/Recipes) | 常见任务的可抄片段 |」「| [开发与发布](https://github.com/yuanqimanong/IPClick/wiki/Development) | 本地环境、测试、发版 |」；并在「🛠️ 开发」末尾加一句「完整的开发与发布流程见 [开发与发布](…/Development)」——这一节也就能顺势瘦下来。"
+ },
+ {
+  "doc": "README.md",
+  "location": "🖥️ Web 管理端 · 六个页面 表格下方的引注（README.md:247）",
+  "kind": "unclear",
+  "severity": "low",
+  "claim": "> 节点管理并在 `/config?tab=cluster` 里——它本来就是集群配置的一部分。`/nodes` 会自动跳过去。",
+  "reality": "行为描述是对的（src/ipclick/web/server.py:276-277：`if path == \"/nodes\": return self._redirect(\"/config?tab=cluster\")`），但「并在」是错字，整句读不通。",
+  "suggestion": "改成「节点管理**就在** `/config?tab=cluster` 里——它本来就是集群配置的一部分。`/nodes` 会自动跳过去。」"
+ }
+]

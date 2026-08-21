@@ -30,7 +30,8 @@ d.get(url, adapter="camoufox")    # 点名，服务端没装就报 AdapterError
 d.get(url, impersonate="chrome124")
 ```
 
-不传的话用适配器自己的默认。可选值跟随 curl_cffi 版本（`chrome*` / `safari*` / `edge*` 等）。
+不传的话 SDK 会自动填 `impersonate="chrome"`（由 curl_cffi 解析成它当前版本的 Chrome 指纹）。
+可选值跟随 curl_cffi 版本（`chrome*` / `safari*` / `edge*` 等）。
 
 > **只有 curl_cffi 支持 `impersonate`。** 别的适配器收到这个参数会**报错**而不是忽略——
 > 静默忽略的话你以为伪装开着，实际裸奔，被封了都不知道为什么。
@@ -52,6 +53,12 @@ d.get(url, adapter="niquests")
 > 还多支持 HTTP/3，维护两套等价实现不划算。传这两个名字会得到一条明确的迁移提示
 > （"请改用 niquests"），而不是笼统的"不支持"。protobuf 枚举值保留并标了 `deprecated`，
 > 不会被复用——老客户端连上来时报的是有用的话。
+>
+> `undetected_chromedriver` 也带一条专门的提示，但它的说法是**不会实现**而不是"还没做"：
+> 能力与 patchright / camoufox 重叠。要反检测的 Chromium 用 `[patchright]`，
+> 要最彻底的指纹伪装用 `[camoufox]`。
+
+
 
 ## 通用 vs 点名
 
@@ -64,7 +71,8 @@ DrissionPage、Linux 节点用 camoufox，同一份调用代码都能跑。
 
 ## 所有适配器共享的行为
 
-不管用哪个适配器，下面这些都一样——它们实现在基类里而不是各写一遍：
+不管用哪个适配器，下面这些都一样——它们收敛在共享的一层里，而不是各写一遍：
+重试是统一的 `@retry()` 装饰器（`adapters/retry.py`），按 host 限流则在服务层统一施加。
 
 ### 重试
 
@@ -77,11 +85,18 @@ max_backoff = 30                          # 硬上限 300
 retry_codes = [429, 500, 502, 503, 504]
 ```
 
-等待时间 = `initial_backoff × exponent^已重试次数`，封顶 `max_backoff`。
+等待时间 = `initial_backoff × exponent^已重试次数`，封顶 `max_backoff`，
+最后再乘一个 **0.8~1.2 的随机抖动**（避免同一批请求齐步重试，把下游又打一遍）。
+抖动施加在封顶**之后**，所以单次等待的真实上界是 `max_backoff × 1.2`——
+默认 `max_backoff = 30` 时能等到 36 秒。
 连接层异常总是重试，与 `retry_codes` 无关。
 
-**不会重试的东西**：`AdapterError`（依赖缺失、引擎未就绪、脚本语法错、永久性导航错误）。
-这些重试多少次都是同一个结果，只会把失败反馈拖慢好几倍。
+**不会重试的东西**：`AdapterError`（依赖缺失、引擎未就绪）和 `ValidationError`
+（参数不合法、脚本语法错、永久性导航错误）。这些重试多少次都是同一个结果，
+只会把失败反馈拖慢好几倍。
+
+这两类映射到不同的 gRPC 码——`AdapterError` 是 `FAILED_PRECONDITION`，
+`ValidationError` 是 `INVALID_ARGUMENT`——所以只写 `except AdapterError` 会漏掉一半。
 
 单次请求可以覆盖：
 
@@ -92,11 +107,19 @@ d.get(url, max_retries=0, timeout=5)
 ### `allowed_status_codes`
 
 ```python
-d.get(url, allowed_status_codes=[200, 404])
+d.get(url, allowed_status_codes=[200, 503])
 ```
 
-告诉适配器哪些状态码算"正常结束"。默认下 429/5xx 会触发重试；如果你就是要探测 404，
-把它列进来可以省掉三次无谓重试。
+它只做一件事：**把列进来的状态码从重试名单里摘掉**。所以只对本来会重试的码
+（默认 429/500/502/503/504）有意义——上面这个例子是说"503 就 503，别重试了"。
+
+三处容易误解，说清楚：
+
+- **不传时的默认值是 `[200, 404]`**，不是空。所以照抄 `allowed_status_codes=[200, 404]`
+  是个空操作。
+- **404 本来就不重试**，列上它省不下任何一次。
+- **它不改变成功判定。** 摘掉之后 `resp.ok` / `is_success()` 仍然严格只认 2xx，
+  503 不会因为被"允许"就变成成功。
 
 ### 超时
 
@@ -110,8 +133,9 @@ d.get(url, allowed_status_codes=[200, 404])
 
 ## 装没装：现查，不用重启
 
-"这台机器上哪些适配器能用"是**每次现查**的，走 `importlib.util.find_spec()`——
-不执行模块代码，纯文件系统级探测。带来两个实际差别：
+"这台机器上哪些适配器能用"走 `importlib.util.find_spec()` 探测——不执行模块代码，
+纯文件系统级。探测结果带缓存，Web 管理端的「刷新状态」会清掉这份缓存重新探测。
+带来两个实际差别：
 
 - 在终端里 `pip install "ipclick[niquests]"` 之后，Web 管理端点一下「刷新状态」
   就能用了，**不用重启服务**；
@@ -134,16 +158,25 @@ d.get(url, allowed_status_codes=[200, 404])
 from ipclick.adapters.base import DownloaderAdapter
 from ipclick.adapters.registry import register_adapter
 
+from ipclick.dto.response import Response
+
 class MyAdapter(DownloaderAdapter):
     adapter_name = "my_adapter"
 
-    def download(self, task, **kwargs): ...
+    def download(self, url: str, **kwargs) -> Response: ...
 
 register_adapter(MyAdapter)
 ```
 
-注册后 `adapter="my_adapter"` 就能用了。注意这是**服务端**行为——注册要在服务端进程里做，
-客户端只是传一个名字。
+第一个位置参数是 **URL 字符串**，不是 `DownloadTask`——本项目里 task 是另一个东西，
+照着 `task.url` 写必然 `AttributeError`。返回值必须是 `Response`：重试装饰器
+会对它取 `.elapsed_ms`。
+
+**注册只影响服务端进程内的注册表，客户端选不中这个名字。** gRPC 上 `adapter` 字段是
+封闭的 protobuf 枚举，没有字符串逃生口，SDK 在构造请求时就会抛"未知的适配器名称"
+（Web 端的「试一试」走同一条路）。所以自定义适配器眼下只有两条路能真跑起来：
+在服务端进程内直接调用它，或者让它**顶替**一个已有枚举名（`adapter_name = "niquests"`）。
+要一个全新的名字，得改 `dto/proto/task.proto` 的 `AdapterType` 再重新生成代码。
 
 ## 常见报错
 
@@ -153,11 +186,14 @@ register_adapter(MyAdapter)
 | `适配器 'niquests' 需要额外依赖：pip install "ipclick[niquests]"` | 包没装 |
 | `引擎 camoufox 的浏览器本体未就绪，请执行 python -m camoufox fetch` | 包装了、浏览器本体没下 |
 | `下载器适配器 'xxx' 尚未支持，当前可用: …` | 名字拼错了 |
-| `本节点没有开启服务端转发…无法指定目标节点` | Web 端点名了目标节点，但本进程 `forward = "off"` |
+| `转发到节点 X 失败 —— UNAVAILABLE / UNAUTHENTICATED …` | 点名的那台连不上或集群令牌对不上 |
 | `curl_cffi 之外的适配器不支持 impersonate=…` | 见上文 |
 
-这四种说法刻意区分开：「装一下就能用」「再下个浏览器」「改配置」「改代码」，
+这几类说法刻意区分开：「装一下就能用」「再下个浏览器」「改配置」「改代码」「查那台机器」，
 对应的处理动作完全不同。
+
+> 顺带一个容易反过来记的点：`forward = "off"` 时在「试一试」里点名某个节点**不会报错**。
+> 本机没开转发时，那一页会用集群内部令牌**直连**目标节点发一次请求。
 
 ## 下一步
 

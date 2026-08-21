@@ -29,6 +29,9 @@ Downloader(
 都不传就完全按[配置体系](Configuration)解析（最终默认是 `127.0.0.1:9528`）。
 用 `with` 或显式 `close()` 关闭。
 
+`TLSSettings` 不在顶层导出里，要 `from ipclick.tls import TLSSettings`。
+多数时候不用手搓——客户端会自己从 `[SECURITY]` 配置里解析。
+
 另外两个拿客户端的方式——进程级单例 `get_downloader()` 和模块级懒加载对象
 `downloader`——见 [SDK 用法](SDK-Usage#建一个客户端)。
 
@@ -94,7 +97,12 @@ d.request(
   用 `data=<bytes>` 加 `Content-Type: multipart/form-data; boundary=...` 发出去——
   `data` 现在是 bytes 字段，任意二进制都能原样送达。
 - **`impersonate` 只有 `curl_cffi` 支持。** 别的适配器收到会**报错**而不是忽略——
-  静默忽略的话你以为伪装开着，实际裸奔。
+  静默忽略的话你以为伪装开着，实际裸奔。用 `curl_cffi` 而不传时，SDK 会自动填
+  `impersonate="chrome"`。
+- **`allowed_status_codes` 是重试白名单，不是成功判定。** 不传时会被填成
+  `[200, 404]`。它唯一的作用是把列进来的状态码从重试名单里摘掉，所以只对**本来会重试**
+  的码（默认 429/500/502/503/504）有意义；列上 404 是空操作，因为 404 从来就不重试。
+  摘掉之后 `resp.ok` 也不会变 True——那个仍然严格只认 2xx。
 
 ### `stream()`
 
@@ -126,7 +134,9 @@ async with AsyncDownloader() as d:
     resp = await d.get(url)
 ```
 
-接口与同步版一一对应。**服务端仍是同步的**，异步只在客户端这一侧。
+接口与同步版一一对应。服务端**默认**是同步的（一请求一线程），
+`[SERVER].async_mode = true` 可以切到 grpc.aio 协程模式（实验性，默认关）。
+客户端用不用协程、服务端跑哪种并发模型，是两件互不相干的事。
 
 ### 其它
 
@@ -135,8 +145,14 @@ from ipclick import get_downloader, close_all_downloaders, downloader
 
 d = get_downloader()          # 进程内共享实例（按连接参数缓存）
 close_all_downloaders()       # 退出前清理
-with downloader() as d: ...   # 上下文管理器
+
+downloader.get(url)           # 模块级懒实例，首次用到时才建连
+with downloader as d: ...     # 它自己就是上下文管理器
 ```
+
+`downloader` 是一个**实例**而不是工厂函数——`downloader()` 会抛 `TypeError`。
+省掉括号是刻意的：脚本里 `from ipclick import downloader` 之后直接 `downloader.get(url)`
+就能发请求，不用先想清楚连接参数。
 
 ## 数据模型
 
@@ -183,7 +199,7 @@ DownloadTask(uuid="...", url="https://example.com", method=..., adapter=..., ...
 ```python
 from ipclick import HttpMethod, IPClickAdapter, ProxyConfig
 
-HttpMethod.GET / POST / PUT / PATCH / DELETE / HEAD / OPTIONS
+HttpMethod.GET / POST / PUT / PATCH / DELETE / HEAD / OPTIONS / TRACE
 IPClickAdapter.CURL_CFFI / NIQUESTS / BROWSER / CAMOUFOX / PATCHRIGHT / PLAYWRIGHT / DRISSIONPAGE
 ```
 
@@ -203,7 +219,7 @@ from ipclick.exceptions import (
 |---|---|---|
 | `IPClickError` | 所有异常的基类 | |
 | `ValidationError` | 参数非法（URL 空、协议不允许、适配器名拼错） | 改代码 |
-| `URLNotAllowedError` | URL 被 SSRF 策略拦下（`ValidationError` 的子类） | 改 URL 或 `[SECURITY]` |
+| `URLNotAllowedError` | URL 被**服务端** SSRF 准入拦下（`ValidationError` 的子类） | 改 URL 或 `[SECURITY]` |
 | `AdapterError` | 适配器不存在 / 依赖没装 / 浏览器本体未就绪 | 装依赖或改配置 |
 | `ConfigError` | 配置写错（未知引擎名等） | 改配置文件 |
 | `AuthenticationError` | 令牌不对 | 对令牌 |
@@ -214,8 +230,16 @@ from ipclick.exceptions import (
 
 `ValidationError` 同时继承 `ValueError`，所以 `except ValueError` 也能接住。
 
+**客户端拦的和服务端拦的不是一回事。** 客户端只看 URL 前缀（不是 `http://` / `https://`
+就抛 `ValidationError`），协议白名单、内网地址、云元数据地址这些策略全在服务端——
+所以 `d.get("file:///etc/passwd")` 抛的是 `ValidationError`，而
+`d.get("http://169.254.169.254/")` 要等服务端回话才抛 `URLNotAllowedError`。
+
 **只有瞬时传输故障返回 `status_code == -1`，其余一律抛异常。** 这条分界是刻意的：
-把用法错误伪装成网络故障会让人去查网络，而实际要改的是代码或部署。
+把用法错误伪装成网络故障会让人去查网络，而实际要改的是代码或部署。被 SSRF 策略拒绝
+尤其容易误判——它和"目标站点连不上"的排查方向完全相反（一个改 `[SECURITY]`，一个查网络），
+所以服务端的 `PERMISSION_DENIED` 会在客户端还原成 `URLNotAllowedError` 抛出来，
+而不是混进那些返回 `-1` 的传输故障里。
 
 ## 断点续传
 
@@ -224,8 +248,16 @@ from ipclick.resume import download_to_file
 
 result = download_to_file(d, url, "big.zip")
 result.total_bytes
-result.resumed          # 是否从断点接着下的
+result.attempts         # 总共发了几次传输
+result.restarts         # 其中有几次是从头重下
+result.resumed          # attempts > 1，即"断过"；不代表断点续上了
+result.status_code
+result.path
 ```
+
+`resumed` 只说明传输不止一次。真正想知道"断点接上了"要看
+`attempts > 1 and restarts == 0`——服务器不支持 Range 时会从头重下，
+那种情况 `resumed` 同样是 True，但一个字节都没省下。
 
 自动处理 `Range` 与 `If-Range`。
 
@@ -256,14 +288,24 @@ serve(config_path="ipclick.toml", host="0.0.0.0", port=9528)
 from ipclick.adapters.base import DownloaderAdapter
 from ipclick.adapters.registry import register_adapter
 
+from ipclick.dto.response import Response
+
 class MyAdapter(DownloaderAdapter):
     adapter_name = "my_adapter"
-    def download(self, task, **kwargs): ...
+
+    def download(self, url: str, **kwargs) -> Response: ...
 
 register_adapter(MyAdapter)
 ```
 
-注册要在**服务端**进程里做，客户端只是传一个名字。
+第一个位置参数是 **URL 字符串**，不是 `DownloadTask`——本项目里 task 是另一个东西。
+
+注册只影响**服务端进程内**的注册表。但 gRPC 上 `adapter` 字段是一个封闭的
+protobuf 枚举，没有字符串逃生口，所以 `adapter="my_adapter"` 这个名字
+**客户端根本发不出去**（SDK 在构造请求时就会抛"未知的适配器名称"，Web 端的
+「试一试」走同一条路）。自定义适配器目前只有两条路能真正跑起来：在服务端进程内
+直接调用它，或者让它**顶替**一个已有枚举名（`adapter_name = "niquests"`）。
+要一个全新的名字，得改 `dto/proto/task.proto` 的 `AdapterType` 再重新生成代码。
 
 ## 命令行
 
@@ -272,22 +314,26 @@ ipclick --version
 ipclick -e toml                    # 输出 ipclick.toml 模板
 ipclick -e env                     # 输出 .env 模板
 
-ipclick init [-f] [-d DIR]         # 生成 ipclick.toml 与 .env
-ipclick run [-c FILE] [-p PORT] [--host ADDR] [-v] [-w] [--web-port PORT]
-ipclick health [--host H] [-p PORT] [--service NAME] [--timeout S]
+ipclick init [-f] [-d DIR] [-p PORT]   # 生成 ipclick.toml 与 .env
+ipclick run [-c FILE] [-p PORT] [--host ADDR] [-v] [-w] [--web-port PORT] [--web-host ADDR] [--web-lan]
+ipclick health [-c FILE] [--host H] [-p PORT] [--service NAME] [--timeout S]
 ipclick config-info [-c FILE]
 ```
+
+上面四条是部署用的。另有一组给脚本和 AI 调用的命令——`fetch`、`status`、`trace`、
+`node`、`component`、`config`、`skill`，全部支持 `-J/--json`。
+完整清单、每个选项、`--json` 输出契约与退出码都在[命令行](CLI)。
 
 | 命令 | 干什么 |
 |---|---|
 | `init` | 生成配置。`.env` 是 600 权限并自动加进 `.gitignore` |
-| `run` | 起服务端。`-w` 同时起 Web 管理端并把登录信息打到控制台；`--web-port` 覆盖 `[WEB].port`（0.4，同目录起多实例时必须岔开） |
+| `run` | 起服务端。`-w` 同时起 Web 管理端并把登录信息打到控制台；`--web-port` 覆盖 `[WEB].port`（默认 9527，0.4 那会儿是 9530）；同目录起多实例时必须岔开，否则第二个起不来 |
 | `health` | 查 `grpc.health.v1` 状态，脚本里做探针用 |
 | `config-info` | **显示什么真生效了** —— 排查配置问题的第一步 |
 
 ## gRPC 协议
 
-服务名 `TaskService`，四个方法：
+服务名 `TaskService`，五个方法：
 
 | 方法 | 用途 |
 |---|---|
@@ -295,6 +341,7 @@ ipclick config-info [-c FILE]
 | `SendBatch` | 批量 |
 | `SendStream` | 流式下载（**不转发**） |
 | `Ping` | 节点探测——验连通性与鉴权，**不做任何业务动作** |
+| `Component` | 远程管理这台节点上的可选组件（装 / 卸 / 下浏览器本体 / 查状态）。**默认关**，要被操作的那台自己打开 `[CLUSTER].allow_remote_install`，关着时返回 `PERMISSION_DENIED` 并说清要改哪一项 |
 
 `Ping` 的存在是因为 `grpc.health.v1` 回答不了"鉴权对不对"：健康检查刻意免鉴权
 （编排系统的探针通常拿不到密钥），于是"连不上"和"连上了但令牌不对"在它眼里长得

@@ -197,10 +197,16 @@ return resp.text
 from ipclick import ValidationError, AuthenticationError, AdapterError, URLNotAllowedError
 
 d.get("")                              # ValidationError：URL 空
-d.get("file:///etc/passwd")            # URLNotAllowedError：协议不在白名单
+d.get("file:///etc/passwd")            # ValidationError：前缀不是 http:// / https://
+d.get("http://169.254.169.254/")       # URLNotAllowedError：服务端 SSRF 准入拒绝
 d.get(url, adapter="camoufox")         # AdapterError：这个适配器没装
 # 令牌不对                              # AuthenticationError
 ```
+
+**注意上面第二、三行的区别。** 客户端只看 URL 前缀，`file://` 连不上服务端就被
+`ValidationError` 挡了；协议白名单、内网地址、云元数据地址这些策略全在**服务端**，
+要等服务端回话才会抛 `URLNotAllowedError`。所以只写 `except URLNotAllowedError`
+接不住 `file://` 那一条。
 
 异常层次见 [API 参考](API-Reference#异常)。想统一兜住就抓基类 `IPClickError`。
 
@@ -224,7 +230,9 @@ d.get(url, adapter="browser")       # 按平台自动挑一个浏览器引擎
 d.get(url, impersonate="chrome131")
 ```
 
-不传就用配置里的默认值。可选值随 curl_cffi 版本变化，见[适配器](Adapters#curl_cffi--默认)。
+不传时客户端会自动填 `impersonate="chrome"`，curl_cffi 再把它解析成当前版本的
+Chrome 指纹。**没有对应的配置项**——改 `ipclick.toml` 改不动它，要点名版本只能按请求传
+`impersonate=`。可选值随 curl_cffi 版本变化，见[适配器](Adapters#curl_cffi--默认)。
 
 ## 代理
 
@@ -280,14 +288,20 @@ resp = d.get(
 ### 在页面里执行 JS
 
 ```python
-script = """
-document.querySelector('#login').click();
-await new Promise(r => setTimeout(r, 1000));
-return document.title;
-"""
+script = """async () => {
+    document.querySelector('#login').click();
+    await new Promise(r => setTimeout(r, 1000));
+    return document.title;
+}"""
 
 resp = d.get(url, adapter="camoufox", automation_script=script)
 ```
+
+脚本有两种写法，但**只有一种能用 `await`**：直接写函数体（`return document.title;`）
+时，它会被包成一个**同步**箭头函数 `() => { ... }`，函数体里出现 `await` 就是
+JS 语法错（会作为 `ValidationError` 报回来）。要用 `await` 就得像上面那样自己写成
+`async () => {...}` 或 `async function () {...}` 开头——以 `function` / `async` /
+`(` / `=>` 开头的脚本会原样透传，不再包装。
 
 > ⚠️ `automation_script` **绕过 SSRF 准入**——脚本里可以自己发请求到任何地址。
 > 它默认关闭（`[BROWSER].allow_scripts`），只在你信任调用方时打开。
@@ -327,7 +341,10 @@ with Downloader() as d:
     print(result.total_bytes, result.attempts, result.restarts)
 ```
 
-`restarts > 0` 说明中途断过并成功续上。带进度回调：
+`attempts > 1` 说明中途断过；`restarts > 0` 说明**没能续上、从头重下过**——
+服务端没给 206，或者压根不支持 Range，之前下的字节全白费了。
+两个都为真时是"断过且重下过"，只有 `attempts > 1 and restarts == 0` 才是
+"断过并真的续上了"。带进度回调：
 
 ```python
 def on_chunk(received: int, total: int) -> None:
