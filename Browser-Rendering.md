@@ -12,7 +12,7 @@ print(resp.text)          # 渲染后的 HTML，不是初始 HTML
 
 | 引擎 | 内核 | 反检测 | 浏览器本体 | 什么时候用 |
 |---|---|---|---|---|
-| **camoufox** | Firefox | 最彻底（改的是内核层） | 自带一份，约 1 GB | Linux/macOS 默认；对方检测严 |
+| **camoufox** | Firefox | 最彻底（改的是内核层） | 自己那份 Firefox，`python -m camoufox fetch` 单独下，约 1 GB | Linux/macOS 默认；对方检测严 |
 | **patchright** | Chromium | 打过补丁的 Playwright | `patchright install chromium` | 要 Chromium 又要反检测 |
 | **playwright** | 任意三选一 | 无 | `playwright install chromium` | 行为最可预期；自家页面、调试 |
 | **DrissionPage** | Chromium | 中等（CDP 直连） | 用本机已装的 Chrome | Windows 默认；不想再下浏览器 |
@@ -30,7 +30,9 @@ print(resp.text)          # 渲染后的 HTML，不是初始 HTML
 漏了第二步的话，请求会直接失败并告诉你该跑哪条命令：
 
 ```
-FAILED_PRECONDITION: 引擎 camoufox 的浏览器本体未就绪，请执行 python -m camoufox fetch
+FAILED_PRECONDITION: 浏览器引擎 'camoufox' 不可用（包已装，浏览器本体未就绪）：
+~/.cache/camoufox/... 不存在，需要 python -m camoufox fetch。
+安装：pip install "ipclick[camoufox]" && python -m camoufox fetch
 ```
 
 **不会自动下载**——那会让第一个请求卡着下 1 GB 然后超时，而下载还在后台继续跑。
@@ -46,9 +48,9 @@ headless = true
 executable_path = ""           # 指向系统浏览器可省掉 150 MB 下载
 args = []
 no_sandbox = false             # 容器里通常要打开
-user_agent = ""                # 留空则每次随机
-viewport = { width = 1920, height = 1080 }
-wait_until = "load"            # load / domcontentloaded / networkidle / commit
+user_agent = ""                # 留空则每次随机。camoufox 会忽略这一项
+viewport = { width = 1920, height = 1080 }   # 同上，camoufox 忽略
+wait_until = "networkidle"     # load / domcontentloaded / networkidle / commit
 block_resources = ["image", "media", "font"]
 max_pages = 4
 allow_scripts = false
@@ -65,6 +67,9 @@ bypass_list = []
 [BROWSER.timeout]
 page_load = 30
 script_exec = 60
+settle = 5                     # wait_until = "networkidle" 时，load 之后额外等网络
+                               # 空闲的预算上限（秒）。等不到不算失败，按 load 时的
+                               # 内容返回。设 0 = 完全不等
 ```
 
 ### `wait_until` —— 最影响耗时的一项
@@ -73,16 +78,27 @@ script_exec = 60
 |---|---|---|
 | `commit` | 收到响应头 | 最快，但 DOM 基本还是空的 |
 | `domcontentloaded` | HTML 解析完 | JS 还没跑完 |
-| `load` | 所有资源加载完（默认） | 大多数场景够用 |
-| `networkidle` | 网络静默 500ms | **最慢**，页面有轮询/长连接时可能一直等到超时 |
+| `load` | 所有资源加载完 | 快，但 load 之后才由 JS 填进来的内容会**静默少掉** |
+| `networkidle` | 网络静默 500ms（默认） | 最慢，但抓得最全 |
 
-带 WebSocket、SSE 或定时轮询的页面**不要用 `networkidle`**——网络永远不会静默，
-每个请求都会耗满 `page_load` 才返回。
+默认是 `networkidle` 而不是 `load`，因为 `load` 的失败方式最难发现：页面骨架有了、
+状态码 200、正文却少一块——由 JS 在 load 之后填进来的那部分被丢掉了，而没有任何报错。
+
+**networkidle 的经典风险（长连接页面永远等不到静默）已经兜住了。** 实现是两段式：
+先按 `load` 完成导航，再额外等网络空闲，预算是 `[BROWSER.timeout].settle`（默认 5 秒）
+而不是 `page_load`。等不到只打一条 warning，按 load 时的内容正常返回。所以
+WebSocket / SSE / 定时轮询的页面最坏就是多花 5 秒，不会失败也不会卡满 30 秒。
+想省掉这几秒：把 `settle` 设 0，或把 `wait_until` 改回 `load`。
 
 ### `block_resources` —— 最有效的提速手段
 
 只要 HTML 的话，拦掉图片、字体、媒体能省掉大量时间和带宽。默认已经拦了这三类。
 可选值：`image` `media` `font` `stylesheet` `script` `xhr` `fetch` `websocket` `other`。
+
+后四类（`xhr` / `fetch` / `websocket` / `other`）**只在 playwright / patchright /
+camoufox 上有效**——那三个按 Playwright 的 `resource_type` 精确拦截。DrissionPage
+走的是 URL 后缀通配，只认前五类，没有扩展名的请求拦不到；填了后四类能通过校验，
+但一条都拦不掉。（DrissionPage 是 Windows 上的默认引擎。）
 
 > **别拦 `script` 和 `xhr`** ——除非你确定不需要 JS 渲染的内容。拦了它们等于把
 > "用浏览器"这件事本身的意义拿掉了。
@@ -91,6 +107,15 @@ script_exec = 60
 
 同时打开的页面上限。无头浏览器每个页面几十到上百 MB，不设上限很容易把机器打满。
 超出的请求排队等待。
+
+**`max_pages = 0` 是按可用内存自动推导**，不是"不限"。按单页预算算——camoufox 400 MB、
+chromium 系 250 MB——再给系统留 1 GB，硬上限 16。容器里优先读 cgroup 的内存限制而不是
+`/proc/meminfo`，否则会按宿主机的内存算出一个远超容器配额的数字。
+
+按内存而不是按核数，是因为这里的瓶颈从来是内存：页面开到换页的机器，CPU 往往还很闲。
+
+> 这一项**只对 playwright / patchright / camoufox 生效**。DrissionPage 固定串行，
+> 一次只渲染一个页面，调它没有任何效果。
 
 ## 在页面里执行 JS
 
@@ -120,14 +145,26 @@ print(resp.headers["x-ipclick-script-result"])
 
 ## 其它渲染参数
 
+这几项只能从 `automation_config` 里传，**不是顶层参数**：
+
 ```python
-d.get(url, adapter="browser",
-      wait_for_selector="#content",   # 等某个元素出现
-      wait_for_timeout=2000,          # 额外固定等待（毫秒）
-      screenshot=True)                # 返回截图
+import json
+
+d.get(url, adapter="browser", automation_config=json.dumps({
+    "wait_for_selector": "#content",   # 等某个元素出现
+    "wait_for_timeout": 2000,          # 额外固定等待（毫秒）
+    "screenshot": True,                # 返回截图
+    "scroll_to_bottom": True,          # 滚到底，触发懒加载
+    "block_resources": ["image"],      # 按请求覆盖全局配置
+    "wait_until": "load",              # 同上
+}))
 ```
 
 `wait_for_selector` 比拉长 `wait_for_timeout` 好——前者一出现就继续，后者不管好坏都等满。
+
+> ⚠️ **写成顶层参数不会报错，但会被静默忽略。** `d.get(url, screenshot=True)` 这种写法
+> 里，未列名的参数会被塞进一个 passthrough 字段，而浏览器适配器压根不读它——请求照常成功，
+> 只是既不等元素也不截图。同理，`automation_config` 里的键名拼错也不会有任何提示。
 
 ## 性能
 
@@ -137,7 +174,7 @@ d.get(url, adapter="browser",
 |---|---|
 | 热路径（浏览器已起来） | **200~300 ms** |
 | 冷启动（首次拉起浏览器） | ~1.5 s |
-| 永久性导航错误（域名不存在等） | **0.2 s**（原先 16 s） |
+| 永久性导航错误（非法 URL / 被禁协议等） | **0.2 s**（原先 16 s） |
 
 关键改动：
 
@@ -145,8 +182,11 @@ d.get(url, adapter="browser",
    而不是拿着一个死连接反复超时。
 2. **超时预算随任务算**：冷启动额外给 60s 宽限、常规开销给 15s，
    不再用一个固定值同时套在冷热两条路径上。
-3. **永久性导航错误不重试**：`ERR_NAME_NOT_RESOLVED`、`ERR_CONNECTION_REFUSED`
-   这类错误重试三次还是同样的结果。
+3. **永久性导航错误不重试**：`ERR_UNSAFE_PORT`、`ERR_INVALID_URL`、
+   `ERR_UNKNOWN_URL_SCHEME`、`ERR_DISALLOWED_URL_SCHEME`、`ERR_BLOCKED_BY_CLIENT`
+   ——都是"这个 URL 本身就不该访问"，重试三次还是同样的结果。
+   注意 `ERR_NAME_NOT_RESOLVED`、`ERR_CONNECTION_REFUSED` **不在**这个名单里：
+   DNS 和连接失败可能是暂时的，照常重试。
 4. **`browser` 先解析成具体引擎再做缓存键**——否则 `adapter="browser"` 和
    `adapter="camoufox"` 会各自起一个浏览器，内存翻倍。
 5. **调用方已经放弃就不再执行**：gRPC 的 deadline 到了之后继续渲染纯属浪费，
@@ -186,15 +226,23 @@ geoip = false        # 让时区/语言/经纬度与代理出口 IP 对上
 浏览器相关问题的定位路径见[故障排查](Troubleshooting#浏览器渲染)。快速自查：
 
 ```bash
-ipclick config-info     # 看"浏览器引擎"与"本体是否就绪"两行
+ipclick config-info     # 看"引擎:"与"浏览器本体:"两行
 ```
 
-Web 管理端的总览页也会显示每个引擎的三态：**未安装 / 包已装但本体未就绪 / 就绪**。
+同一段还会打"页面上限:"（`max_pages = 0` 时带 auto 标注，能看出自动推导出了几页）
+和"允许页内 JS:"，排查浏览器问题时同样有用。
+
+Web 管理端的总览页显示每个引擎的**四态**：**未装** / **缺本体** / **本体未知** / **可用**。
+「本体未知」多半是 DrissionPage 在 PATH 上没找到 Chrome——用 `[BROWSER].executable_path`
+指过去即可。
 
 ## 装引擎：也可以在 Web 端点按钮
 
 `/components` 页列出四个渲染引擎的**两级**安装状态（Python 包 / 浏览器本体），
-可以就地装包、下载本体、卸载。装完不用重启进程。
+可以就地装包、下载本体、卸载。
+
+DrissionPage 是个例外：它用本机已装的 Chrome，没有"下载本体"这一步，页面上只有
+装包 / 卸载两个按钮，本体状态是探测 PATH 上有没有 Chrome / Chromium / Edge。装完不用重启进程。
 
 两级必须分开看：`pip install "ipclick[camoufox]"` 只装几 MB 的 Python 包，浏览器本体
 （约 1 GB）是 `python -m camoufox fetch` 下的。只报一级的话，装了包没 fetch 的机器会

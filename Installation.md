@@ -46,14 +46,17 @@ pip install "ipclick[linux]"   # curl_cffi + camoufox + patchright
 > **各解一份依赖**——于是 `[playwright]` 能跟上上游（当前 `>=1.62.0`），同时
 > `[camoufox]` 仍然装得上它自己那份 `playwright<1.61`。
 >
-> 代价是 **`--all-extras` 用不了**（它会同时点亮这两个互斥 extra 而直接失败），
+> 实际声明了**两组**互斥：`[camoufox]` × `[playwright]`，以及 `[linux]` × `[playwright]`
+> ——后者是因为 `[linux]` 本身聚合了 camoufox，所以 `ipclick[linux,playwright]` 同样解不出来。
+>
+> 代价是 **`--all-extras` 用不了**（它会同时点亮互斥的 extra 而直接失败），
 > 装可选适配器时要逐个 `--extra` 列出。
 >
 > 只装 `[playwright]` 不装 camoufox 的话，区间上限 `<2.0.0` 允许你拿到最新版。
 
 ### 为什么没有 `[all]`
 
-四个浏览器内核全装是 70+ 个包和上 G 的浏览器本体，而一台机器只会用其中一个。
+四个浏览器内核全装是 60 多个包和上 G 的浏览器本体，而一台机器只会用其中一个。
 提供 `[all]` 只会让人不假思索地装上，然后抱怨包太大。
 
 ### 各组合的实际体积
@@ -61,12 +64,16 @@ pip install "ipclick[linux]"   # curl_cffi + camoufox + patchright
 | 命令 | 包数 |
 |---|---|
 | `pip install ipclick` | 17 |
-| `+ [niquests]` | 22 |
-| `+ [niquests,playwright]` | 27 |
-| `+ [win]`（DrissionPage） | 20 |
-| `+ [linux]`（camoufox + patchright） | 33 |
+| `+ [niquests]` | 24 |
+| `+ [niquests,playwright]` | 约 30 |
+| `+ [win]`（DrissionPage） | 33 |
+| `+ [linux]`（camoufox + patchright） | 约 50 |
 
-（不含浏览器本体，见下。）
+（数字取自仓库 `uv.lock` 的 Linux / CPython 解析，不含浏览器本体；随上游依赖会有出入，
+看量级就好。）
+
+`[win]` 比 `[niquests]` 重得多，容易反直觉——DrissionPage 拉进来 lxml、psutil、
+requests、tldextract、openpyxl 一长串传递依赖。
 
 ## 浏览器引擎是**两步**安装
 
@@ -109,15 +116,20 @@ engine = "playwright"
 executable_path = "/usr/bin/chromium"   # 容器里常见
 ```
 
-设了 `executable_path` 之后，安装状态检测以它为准。camoufox 例外——它必须用自己那份
-打过补丁的 Firefox，指别的没有意义。
+设了 `executable_path` 之后，安装状态检测与启动都以它为准——**camoufox 也不例外**。
+
+这恰恰是个配置陷阱：camoufox 的全部反检测能力来自它自己那份打过补丁的 Firefox，
+把 `executable_path` 指向普通 Firefox 会静默丢掉这些补丁，不报错、也不回落。
+`engine = "camoufox"` 时请把这一项留空。
 
 ## 从源码安装
 
 ```bash
 git clone https://github.com/yuanqimanong/IPClick.git
 cd IPClick
-uv sync --all-extras --all-groups      # 推荐，用 uv
+uv sync --all-groups                   # 推荐，用 uv（含开发依赖，不含可选适配器）
+# 要可选适配器就逐个列出，不能用 --all-extras（见上文「版本区间」的互斥说明）
+uv sync --all-groups --extra niquests --extra camoufox --extra patchright
 # 或
 pip install -e ".[niquests,playwright]"
 ```
@@ -133,8 +145,9 @@ uv run python src/ipclick/dto/proto/generate.py
 ## 系统要求
 
 - **Python** ≥ 3.11（用到了 `tomllib`、`StrEnum` 等）
-- **内存**：纯 HTTP 用途几十 MB 足够；开浏览器渲染每个引擎实例约 **600 MB**，
-  集群里每个会执行渲染的节点各占一份，见[性能与容量](Performance#容量规划)
+- **内存**：纯 HTTP 用途几十 MB 足够；开浏览器渲染时 Chromium 系每个实例约 **600 MB**，
+  **camoufox 更高**（Firefox 加一整套扩展）。集群里每个会执行渲染的节点各占一份，
+  见[性能与容量](Performance#容量规划)
 - **操作系统**：Linux / macOS / Windows 都支持。浏览器引擎的默认选择按平台不同：
   Windows → DrissionPage，其余 → camoufox
 
@@ -168,8 +181,9 @@ ipclick config-info      # 逐项显示"什么真生效了"
 （环境变量 / 配置文件 / 未配置）、限流设置、浏览器引擎与**浏览器本体是否就绪**、
 链路记录状态。配错了的东西在这里一眼能看出来。
 
-> **"装没装"是每次现查的**（走 `importlib.util.find_spec`，不执行模块代码）。
-> 这意味着在终端里装完 / 卸完，Web 管理端点一下「刷新状态」就能看到，不用重启进程。
+> **"装没装"是探测出来的**（走 `importlib.util.find_spec`，不执行模块代码），
+> 结果缓存在进程内直到显式刷新。所以在终端里装完 / 卸完，Web 管理端点一下
+> 「刷新状态」就能看到，不用重启进程。
 > 换成模块级 `try: import` 的话，结论会固化在进程启动那一刻，卸载更是完全探测不出来。
 
 ## 下一步

@@ -21,7 +21,8 @@ ipclick init                 # 生成 ipclick.toml 与 .env（600 权限）
 ipclick run -w               # 起服务 + Web 管理端
 ```
 
-控制台会打出 Web 管理端地址与登录信息。另开一个终端：
+控制台会打出 Web 管理端地址与用户名。密码就是上一步 `init` 写进 `.env` 的那个
+（没配密码时才会随机生成并打印出来）。另开一个终端：
 
 ```bash
 ipclick fetch https://example.com --json
