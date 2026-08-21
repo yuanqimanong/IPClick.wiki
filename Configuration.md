@@ -38,7 +38,9 @@ IPCLICK_CLUSTER_SECRET        集群共享密钥（所有节点一致；每台�
 1. **命令行参数 / 构造函数参数** —— `ipclick run -p 9528`、`Downloader(port=9528)`
 2. **真实环境变量**
 3. **当前工作目录的 `.env`** —— 只填补尚未设置的变量，不覆盖已有的
-4. **配置文件** —— `-c` 指定的，或当前目录的 `ipclick.toml` / `.ipclick.toml`
+4. **配置文件** —— `-c` 指定的，或当前目录的 `ipclick-<端口>.toml` /
+   `.ipclick-<端口>.toml` / `ipclick.toml` / `.ipclick.toml`
+   （带端口的那两个只在 `--port` 给了值时参与查找）
 5. **`~/.ipclick/config.toml`**
 6. **包内默认配置**
 
@@ -102,24 +104,51 @@ debug = false         # 强制 DEBUG 级别日志，覆盖 [LOG].level
 
 ```toml
 [SERVER]
-host = "[::]"        # 监听地址。"[::]" = 所有网卡（IPv4 + IPv6）
+host = "[::]"              # 监听地址。"[::]" = 所有网卡（IPv4 + IPv6）
 port = 9528
-max_workers = 100    # gRPC 线程池大小
+max_workers = 100          # gRPC 线程池大小
+processes = 1              # 工作进程数。0 = 按核数自动（上限 8）；仅 Unix
+max_concurrent_rpcs = 0    # 准入上限（能排多长的队）。0 = max_workers × 8
+max_concurrent_streams = 0 # 单条 HTTP/2 连接上的并发流上限。0 = 用 gRPC 默认
+async_mode = false         # 换成 grpc.aio 协程服务端（实验性）
+compression = ""           # 响应压缩：""/gzip/deflate
 ```
+
+### `processes` —— 想用满多核就得调它
+
+服务端默认单进程，**GIL 才是吞吐天花板**：实测 16 核机器上单进程只能用出 1.45 个核，
+把 `max_workers` 从 32 调到 256 对吞吐没有任何影响（279.8 / 277.9 QPS，差异在噪声内）。
+多进程靠 SO_REUSEPORT 共享同一个端口，分发由内核做，对调用方完全透明（仍然只有一个
+地址一个端口）。实测 4 进程 313 → 663 QPS。
+
+三个前提要知道：**仅 Unix**（Windows 上会打告警并降级成单进程）、
+**Web 管理端只在 0 号进程起**（否则几个进程抢同一个 Web 端口）、
+**内存按进程数线性增长**（每进程各有一份适配器与连接池，浏览器渲染时尤其要算）。
+
+### `max_concurrent_rpcs` —— 并发一上去就大面积失败时看这里
+
+并发打上去之后大量请求失败、而服务端 CPU 却很空闲，通常不是线程不够而是**准入满了**。
+这一项决定"队能排多长"，`max_workers` 决定"同时能干多少活"，是两件事。
+客户端收到 `UNAVAILABLE` 且带 `RST_STREAM(REFUSED_STREAM)` 时，要调的就是它。
 
 `max_workers` 有三重含义，调之前要知道：
 
 1. 同时能处理多少个请求 —— 服务端是**一请求一线程**做阻塞 IO
-2. `SendBatch` 的并发度上限（批量不会再开一个自己的池，否则总并发变成
-   `max_workers × 批量数`，把下游打爆）
-3. gRPC 的 `maximum_concurrent_rpcs` 设为它的两倍，超出的请求排队而不是无限堆积
+2. `SendBatch` 的并发度上限。批量**有**自己的线程池（线程名 `ipclick-batch`），
+   但容量同样取 `max_workers`，所以总并发不会变成 `max_workers × 批量数` 把下游打爆
+3. gRPC 的 `maximum_concurrent_rpcs` 默认取它的 **8 倍**（即 `max_concurrent_rpcs = 0`
+   时），超出的请求排队而不是无限堆积；也可以显式写一个值
+
+> 第 3 条在 0.5.0 之前是 ×2，实测 500 并发下成功率掉到 68.7%（症状是客户端收到
+> `RST_STREAM(REFUSED_STREAM)`）才改成 ×8。看到旧文档写"两倍"的话，那是被修掉的版本。
 
 按 host 限流的等待也占着线程，所以 `per_host_max_concurrent` 设得很小时，
 `max_workers` 要留够余量。见[性能](Performance#按-host-限流)。
 
-> 端口撞了会**直接起不来**（IPClick 显式关掉了 `SO_REUSEPORT`）。
-> gRPC 默认开着它，后果是两个进程都在监听、请求被内核随机分给其中一个——
-> 症状是"改了配置只有一半生效"，极难定位。
+> 端口撞了会**直接起不来**——但机制分两种。单进程下 IPClick 显式关掉了 `SO_REUSEPORT`
+> （gRPC 默认开着它，后果是两个进程都在监听、请求被内核随机分给其中一个，症状是
+> "改了配置只有一半生效"，极难定位）。`processes > 1` 时必须开着它才能共享端口，
+> 这时改由 fork 之前的一次**独占试绑**来保证端口冲突照样起不来。
 
 ## `[PROXY]`
 
@@ -157,7 +186,7 @@ d.get(url, proxy=False)                       # 强制直连
 health_check = true   # 注册 grpc.health.v1（免鉴权，供 K8s 探针用）
 
 [LOG]
-level = "info"        # debug / info / warning / error
+level = "info"        # trace / debug / info / success / warning / error / critical
 format = ""           # 留空用内置格式
 output = "stdout"     # 三种写法见下
 
@@ -169,7 +198,9 @@ max_backups = 5
 ### `[LOG].output` 的三种写法
 
 ```toml
-output = "stdout"           # 只打控制台（默认）；"stderr" 同理
+output = "stdout"           # 只打控制台（默认）。"stderr" 和留空等价——
+                            # 三者实际都写 stderr，好让日志不污染 --json 的 stdout
+                            # 契约。想重定向到文件请用 2>，或者直接填文件名（见下）
 output = "logs/app.log"     # 写这个文件；没有扩展名时自动补 .log
 output = "logs/"            # 以斜杠结尾 = 写进这个**目录**，文件名用 ipclick.log
 ```
@@ -183,6 +214,9 @@ output = "logs/"            # 以斜杠结尾 = 写进这个**目录**，文件�
 这种花括号写法，**不是**标准库 logging 的 `%(asctime)s`。写成后者的话 loguru 会把它当
 普通文本原样打出来，每行日志变成一串字面量。所以 IPClick 会识别出这种写法、告警并忽略，
 而不是照用。
+
+另外 format 里**必须含 `{message}`**，否则同样告警并回退内置格式——少了它整条日志
+正文都会丢掉。
 
 例：`format = "[{time:YYYY-MM-DD HH:mm:ss}] {level: <8} | {message}"`
 

@@ -14,7 +14,7 @@ sqlite_enabled = false         # 落盘。开了才能查历史与跨天统计
 sqlite_path = "ipclick-trace.{port}.db"   # {port} = 运行时实际监听端口，见下
 retention_days = 30            # 超期每小时清理一次；0 = 永久保留
 only_errors = false            # 只记失败的
-queue_size = 5000              # 写队列容量
+queue_size = 5000              # 写队列容量。最小 100，写小了会告警并回落到 5000
 record_url = true              # false = 只记 host
 ```
 
@@ -44,6 +44,9 @@ SQLite 默认关，是因为多数人只需要"刚才发生了什么"，不该�
 重试次数、是否为转发请求、排队耗时、错误信息、是否流式。
 
 **刻意不记**：请求头、cookie、请求体、代理串。
+
+落盘那一份有截断：**URL 只存前 512 字符，错误信息只存前 500 字符**；内存缓冲里是完整的。
+查带一长串 query 的接口时，这个差异容易被当成"记错了"。
 
 那些含机密，而这些记录是要在 Web 端展示的。要看完整请求内容请把 `[LOG].level`
 调成 `debug`——那是日志的事，日志有它自己的访问控制。
@@ -92,13 +95,23 @@ Web 端的[请求流页](Web-Console#请求流-trace)是主要入口。程序里
 from ipclick.trace import get_recorder
 
 r = get_recorder()
-r.recent(limit=50)                              # 内存里最近的
-r.query(limit=100, status_class="failed")       # 落盘的，可筛选
-r.query(keyword="example.com", adapter="browser")
-r.stats(days=7)                                 # 统计
+r.recent(limit=50)          # 内存里最近的，返回 list[TraceRecord]
+
+# query() 返回 (记录列表, 数据来源) 两个值
+records, source = r.query(limit=100, status_class="failed")
+records, source = r.query(keyword="example.com", adapter="browser")
+
+r.stats(days=7)             # 统计，结构见下
 ```
 
-`status_class` 可选 `ok` / `failed`。`failed` 的定义是 `status_code < 0 或 >= 400`。
+`query()` 比 `recent()` 多返回一个 `source`：`"sqlite"` 或 `"memory"`。
+落盘没开、或 sink 写坏了的时候它会自动退回内存，`source` 就是唯一能看出这件事的地方
+——否则你会以为在查历史，其实只查到了最近 500 条。
+
+`status_class` 可选 `2xx` / `3xx` / `4xx` / `5xx` / `failure` / `failed`
+（`error` 是 `failed` 的别名）。`failed` 的定义是 `status_code < 200 或 >= 400`，
+`failure` 只要 `< 200`（也就是压根没拿到 HTTP 响应的那些）。
+**没有 `ok` 这个取值**，填了等于不筛。
 
 **关键词是字面匹配**——`%` 和 `_` 会被转义，搜 `api_v2` 不会匹配到 `apiXv2`。
 URL 里这两个字符太常见（`/api_v2/`、`utm_source=`），不转义的话筛出来的东西
@@ -109,15 +122,28 @@ URL 里这两个字符太常见（`/api_v2/`、`utm_source=`），不转义的�
 ```python
 r.stats(days=30)
 # {
-#   "total": 12045, "ok": 11890, "failed": 155,
-#   "success_rate": 98.7, "avg_ms": 412.3, "bytes": 1502398112,
-#   "by_adapter": {...},
-#   "source": "sqlite", "dropped": 0, "sqlite_failed": False,
+#   # 本进程的实时计数（重启归零）
+#   "process": {"total": 12045, "ok": 11890, "failed": 155,
+#               "success_rate": 98.7, "avg_ms": 412.3,
+#               "bytes": 1502398112, "by_adapter": {...}},
+#   # 记录后端自己的状态
+#   "recorder": {"source": "sqlite", "dropped": 0, "sqlite_failed": False},
+#
+#   # 以下四项只在 sqlite_enabled 且 sink 健康时才出现
+#   "window_days": 30,
+#   "window": {...},        # 这个时间窗的聚合
+#   "daily": [...],         # 按天趋势
+#   "top_hosts": [...],     # 目标站点排行
 # }
 ```
 
-统计结果有 **10 秒的窗口缓存**。Web 端每 2 秒轮询一次，不缓存的话每次都会对整个保留期
-做一次聚合——记录一多就是每 2 秒扫一遍几十万行。
+两层的分工要分清：**`process` 是本进程从启动至今的实时计数**（重启就归零，也不跨节点），
+**`window` / `daily` / `top_hosts` 才是落盘数据的聚合**。只看 `process` 会把"刚重启过"
+误读成"没有流量"。
+
+统计结果有 **10 秒的窗口缓存**。Web 端默认每 5 秒轮询一次（请求流页最快可切到 1 秒），
+不缓存的话每次都会对整个保留期做一次聚合——记录一多就是每几秒扫一遍几十万行。
+缓存 TTL 取 10 秒就是按这个轮询周期定的。
 
 目标站点排行走 SQL 的 `GROUP BY`（`host` 是独立的列，建库时就算好），不是把记录全拉到
 Python 里再统计。

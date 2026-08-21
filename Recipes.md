@@ -132,7 +132,12 @@ from ipclick import Downloader
 from ipclick.resume import download_to_file
 
 def progress(received: int, total: int) -> None:
-    pct = received / total * 100 if total else 0
+    # total 是 -1 表示目标站点没给 Content-Length，服务端也不知道总长——
+    # 这时算百分比会得到负数，所以要按 total > 0 分开处理
+    if total <= 0:
+        print(f"\r{received / 1e6:.1f} MB（总长未知）", end="")
+        return
+    pct = received / total * 100
     print(f"\r{received / 1e6:.1f} MB / {total / 1e6:.1f} MB ({pct:.1f}%)", end="")
 
 with Downloader() as d:
@@ -144,6 +149,10 @@ with Downloader() as d:
 ## 边下边处理，不落盘
 
 ```python
+import json
+
+from ipclick import Downloader
+
 with Downloader() as d:
     with d.stream("https://example.com/data.ndjson") as s:
         buf = b""
@@ -189,7 +198,7 @@ with Downloader() as d:
 ```python
 from ipclick import create_client
 
-d = create_client()          # [GENERAL].mode = "cluster" 时给集群客户端
+with create_client() as d:   # [GENERAL].mode = "cluster" 时给集群客户端
 resp = d.get("https://example.com")
 print(resp.trace.node_id)    # 实际是哪台机器抓的
 ```
@@ -229,15 +238,23 @@ with Downloader() as d:
 
 ## 把 4xx 当成正常结果
 
-默认 4xx/5xx 会让 `resp.ok` 是 `False`，但有时 404 本身就是你要的答案：
+默认 4xx/5xx 会让 `resp.ok` 是 `False`，但有时这个状态码本身就是你要的答案：
 
 ```python
-resp = d.get(url, allowed_status_codes=[200, 404])
+resp = d.get(url, allowed_status_codes=[200, 429])
+if resp.status_code == 429:
+    print("被限速了，交给上层排队重试")
+
+resp = d.get(url)                # 404 不必特别声明，它默认就在名单里
 if resp.status_code == 404:
     print("确认不存在")
 ```
 
-这也会让适配器**不再为这个状态码重试**——省掉三次无意义的等待。
+这也会让适配器**不再为这个状态码重试**——上面这个例子省掉的就是 429 那三轮退避等待。
+
+只对本来会重试的码（默认 429/500/502/503/504）有意义。拿 404 举例是没用的：
+它压根不在重试集合里，列上去省不掉任何等待。另外它也不改变成功判定——
+`resp.ok` 仍然只认 2xx。
 
 ## 查"刚才那个请求为什么失败"
 

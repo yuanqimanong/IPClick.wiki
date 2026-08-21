@@ -15,9 +15,15 @@ uv sync --all-groups \
   --extra niquests --extra camoufox --extra patchright --extra drissionpage
 ```
 
-**不能用 `--all-extras`。** `[camoufox]` 与 `[playwright]` 在 `[tool.uv].conflicts`
-里声明为互斥（camoufox 钉着 `playwright<1.61`），`--all-extras` 会同时点亮两者而直接
-失败。声明成互斥的好处是 uv 会为两者各解一份依赖，`[playwright]` 才能跟上上游版本。
+**不能用 `--all-extras`。** `[tool.uv].conflicts` 里声明了**两组**互斥：
+`[camoufox]` × `[playwright]`（camoufox 钉着 `playwright<1.61`，而 `[playwright]` extra
+要 `>=1.62.0`），以及 `[linux]` × `[playwright]`——后者是因为 `[linux]` 本身聚合了
+camoufox，所以 `--extra linux --extra playwright` 同样会失败。`--all-extras` 会一次点亮
+所有互斥项，必定解不出来。声明成互斥的好处是 uv 会为两者各解一份依赖，`[playwright]`
+才能跟上上游版本。
+
+pyproject 一共 7 个 extras，其中两个是按平台的聚合：`[win]` = DrissionPage，
+`[linux]` = camoufox + patchright。
 
 不用 uv 的话：
 
@@ -64,10 +70,10 @@ uv run pytest
 
 | job | 干什么 |
 |---|---|
-| `checks` | 上面四条门禁的前三条 + 验证 protobuf 生成产物是最新的。装齐可选 extras，好让 basedpyright 能解析它们的 import |
+| `checks` | 上面四条门禁的前三条 + 验证 protobuf 生成产物是最新的。装 `lint` / `proto` 两组依赖 + 四个可选 extra（niquests / camoufox / patchright / drissionpage，**刻意不含 playwright**——它与 camoufox 互斥），好让 basedpyright 能解析它们的 import |
 | `test (3.11)` / `test (3.14)` | **刻意不装任何 extra**——绝大多数用户只装核心依赖，这个 job 同时验证"可选适配器缺席时仍能 import 与运行" |
 | `build` | `uv build` + `twine check` + 校验包数据（配置模板、proto、`py.typed`、`SKILL.md`）都打进了 wheel |
-| `docker` | 构建镜像并冒烟测试 |
+| `docker` | 先建 `ENGINE=none` 的 slim 镜像快速验 Dockerfile，再建实际发布的默认镜像，最后断言 `ipclick component list` 里 patchright 显示「就绪」——确认浏览器本体真被打进去、且非 root 用户读得到。刻意不发真实请求，CI 里依赖外部站点会引入无关的红 |
 
 Python 版本只测 `requires-python` 的两端（3.11 / 3.14）。中间的 3.12 / 3.13 仍是
 声称支持但不做验证——这是换 CI 时间的有意取舍。
@@ -126,13 +132,22 @@ src/ipclick/
 │   ├── node.py            节点模型与配置
 │   ├── pool.py            节点池与健康探测
 │   ├── balancer.py        轮询 / 随机 / 加权
+│   ├── client.py          客户端分发 + 故障转移
 │   ├── forwarder.py       服务端转发（async_forwarder.py 是协程版）
+│   ├── discovery.py       static / dns 节点发现
+│   ├── probe.py           节点探测：连通性与集群内部鉴权分开报
+│   ├── status_page.py     只读状态页
 │   └── tokens.py          共享密钥派生每节点令牌
 ├── web/               # Web 管理端
 │   ├── server.py          HTTP、会话、CSRF、路由、CSP
+│   ├── auth.py            凭据、会话、登录限速
 │   ├── snapshot.py        仪表盘 / 请求流 / 集群的数据快照
 │   ├── pages/             各页面的数据与操作（门面 + 5 个页面对象）
 │   ├── templates/         渲染，按页面分文件
+│   ├── assets.py          CSS 与两段内联 JS —— CSP 脚本哈希的唯一来源
+│   ├── installer.py       受限子进程装 / 卸可选组件（白名单 + 后台任务）
+│   ├── deploy.py          为子节点生成 toml / .env / 启动命令 / zip
+│   ├── curl_parser.py     把 curl 命令解析成「试一试」表单
 │   └── editable.py        可改配置的白名单
 ├── config_loader/     # 配置加载与写回
 ├── dto/               # 数据模型与 protobuf
@@ -154,7 +169,8 @@ src/ipclick/
   塞一段业务代码。
 - **`rpc/options.py` 是 keepalive 的唯一来源。** 这些选项曾在三处各抄一份，
   结果客户端 ping 间隔撞上服务端下限，空闲通道必然被 GOAWAY 掉。
-  现在服务端的下限由客户端间隔推导，改一处就够。
+  现在 `min_ping_interval_without_data` 由客户端 keepalive 间隔推导（取一半），
+  改一处就够；`min_time_between_pings` 仍是写死的 10 秒，它只要小于客户端间隔就安全。
 - **`utils/coerce.py` 收敛所有配置强转。** 宽松读取（读不出来用默认值）与严格校验
   （读不出来报错）是两套函数，别混用。
 

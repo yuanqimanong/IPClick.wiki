@@ -11,31 +11,41 @@ ipclick config-info
 
 ## 读懂报错
 
-IPClick 刻意把四类问题分开报，因为处理动作完全不同：
+IPClick 刻意把这几类问题分开报，因为处理动作完全不同：
 
 | 症状 | 类别 | 该做什么 |
 |---|---|---|
 | `status_code == -1` | 瞬时传输故障 | 看 `resp.error`，多半是网络/目标站点 |
 | `ValidationError` | 参数写错 | 改代码 |
+| `URLNotAllowedError` | URL 被服务端 SSRF 准入拒绝 | 改 URL 或 `[SECURITY]` |
 | `AdapterError` | 服务端能力缺失 | 装依赖 / 下浏览器本体 / 改配置 |
 | `AuthenticationError` | 鉴权 | 对令牌 |
 | `ConfigError` | 配置写错 | 改配置文件 |
 
 **只有瞬时传输故障返回 `-1`。** 把用法错误伪装成网络故障会让人查错方向——
-这是刻意的设计。
+这是刻意的设计。被 SSRF 策略拒绝尤其容易混进来，所以它会作为 `URLNotAllowedError`
+抛出来而不是变成一条 `-1` 的响应：这两者的排查方向完全相反。
+
+有一处不对称值得知道：`d.get()` / `d.request()` 会把 `TransportError` 吞掉、转成
+`status_code == -1` 的响应，但 `d.download()` / `d.stream()` / `d.batch()`
+**会把它原样抛出来**。
 
 ## 启动
 
 ### 端口被占用
 
 ```
-Failed to bind to port 9528
+Failed to bind to address [::]:9528
 ```
 
-IPClick 显式关掉了 `SO_REUSEPORT`，所以端口撞了会**直接起不来**。
+（前半段取决于 `[SERVER].host`，默认是 `[::]`。）
 
+**单进程模式（默认）下** IPClick 显式关掉了 `SO_REUSEPORT`，所以端口撞了会直接起不来。
 gRPC 默认是开着它的，那样两个进程都能"成功"监听，请求被内核随机分给其中一个——
 症状是"改了配置只有一半生效"，极难定位。宁可起不来。
+
+`[SERVER].processes > 1` 时反过来：多个 worker 就是靠 `SO_REUSEPORT` 共享同一个端口，
+必须开着。这时端口冲突改由 fork 之前的一次独占试绑来拦，结论仍然是起不来，但机制不同。
 
 找出占用者：
 
@@ -81,10 +91,14 @@ d.get(url, adapter="browser")      # 真浏览器
 d.get(url, impersonate="chrome124")  # curl_cffi 指定指纹
 ```
 
-### `ValidationError: 不允许的协议`
+### `URLNotAllowedError: 不允许的协议`
 
 `[SECURITY].allowed_schemes` 只放行 `http` / `https`。这是 SSRF 防护的一部分，
 见[安全](Security#1-ssrf-防护)。
+
+注意拦的位置：这条是**服务端**的策略，所以异常要等服务端回话才抛。客户端只拦
+URL 前缀，`d.get("file:///etc/passwd")` 压根出不了本机，抛的是 `ValidationError`。
+两条都想接住就抓 `ValidationError`——`URLNotAllowedError` 是它的子类。
 
 ### `RESOURCE_EXHAUSTED`
 
@@ -117,7 +131,7 @@ per_host_wait_timeout = 60
 
 ## 浏览器渲染
 
-### `FAILED_PRECONDITION: 引擎 X 的浏览器本体未就绪`
+### `FAILED_PRECONDITION: 浏览器引擎 'X' 不可用（包已装，浏览器本体未就绪）`
 
 pip 包装了，浏览器本体没下。**这是两步安装**：
 
@@ -181,9 +195,19 @@ with Downloader(host="10.0.0.1") as d:
         print(d.get("https://example.com").trace.node_id)
 ```
 
-### 日志说"无法识别本节点身份"
+### 日志说"未能在 nodes 里识别出本节点"
 
 `self_id` 没配又自动识别失败。后果是**本节点只转发不执行任务**——安全但浪费一台机器。
+
+相邻还有两条告警，处理动作各不相同：
+
+- `[CLUSTER].self_id = ... 不在 nodes 列表里` —— 配了但拼错了，或 nodes 里漏了这台。
+- `有多个节点匹配本机监听地址（...），请显式设置 [CLUSTER].self_id` —— nodes 里有多条
+  指向同一个地址，自动识别不敢猜，只能显式指定。
+
+顺带一条同源的坑：配了 `IPCLICK_CLUSTER_SECRET` 但 self_id 识别不出来时，本节点
+**不接受任何集群内部令牌**（其他节点转发过来全是 `UNAUTHENTICATED`）。0.7.0 起这种
+情况会单独打一条点名 `[CLUSTER].self_id` 的告警。
 
 ```bash
 IPCLICK_CLUSTER_SELF_ID=n1
