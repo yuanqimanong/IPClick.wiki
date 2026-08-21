@@ -24,8 +24,12 @@ allowlist = []
 
 ### `block_metadata_endpoints`（默认开）
 
-拦截云厂商实例元数据地址（`169.254.169.254` 等）。这是 SSRF 最典型的目标——
-一次请求就能拿到实例的 IAM 凭据。**没有正当的代理用途，建议保持开启。**
+拦截云厂商实例元数据地址。这是 SSRF 最典型的目标——一次请求就能拿到实例的 IAM 凭据。
+**没有正当的代理用途，建议保持开启。**
+
+名单是三个字面地址：`169.254.169.254`（AWS / GCP / Azure）、`100.100.100.200`（阿里云）、
+`fd00:ec2::254`（AWS IPv6）。`block_private_networks` 覆盖整个 link-local 段，
+所以开了它等于连带覆盖这三个。
 
 ### `block_private_networks`（默认关）
 
@@ -40,13 +44,45 @@ block_private_networks = true
 allowlist = ["10.0.0.5", "internal-api.corp"]   # 确实要放行的
 ```
 
+`allowlist` 的匹配规则是**主机名精确相等**（小写化后比字符串），**不认 CIDR、也不认
+`*.corp` 这种通配**——写 `10.0.0.0/8` 只会放行字面量为 `10.0.0.0/8` 的主机，等于什么都
+没放行，而且不会报错。要放行一个网段就把里面确实要用的地址逐个列出来。
+
+它也不看解析后的 IP：写 `internal-api.corp` 放行的是这个名字，不是它当前指向的地址。
+另外它比元数据、内网检查**先**判定——所以往 allowlist 里写 `169.254.169.254`
+就等于把元数据防护对这个地址整个关掉了。
+
 不开的话，任何能调你服务的人都能让它去请求 `http://192.168.1.1/`、
 `http://localhost:6379/`（Redis 协议在 HTTP 之上也能被利用）等等。
 
 ### `allowed_schemes`
 
 只允许 `http` / `https`。`file://`、`gopher://`、`dict://` 这些是 SSRF 的经典放大器。
-不在白名单里的协议会得到 `ValidationError`，**在发出去之前**就被拦掉。
+不在白名单里的协议会得到 `URLNotAllowedError`（`ValidationError` 的子类），
+**在发出去之前**就被拦掉。
+
+**SSRF 拒绝在客户端是抛异常，不是返回一条错误响应。** 服务端回 `PERMISSION_DENIED`，
+SDK 还原成 `URLNotAllowedError` 抛出来——`d.get()` 只会把 `TransportError` 吞成
+`status_code == -1`，这一类不吞。所以它和"目标站点连不上"能一眼分开：
+一个要改 `[SECURITY]` 策略，一个要查网络。
+
+### ⚠️ 准入只检你传进来的那个 URL，重定向目标不复检
+
+这是本节最要紧的一条限制。准入在请求发出**之前**校验一次，之后适配器带着
+`allow_redirects` 默认值（true）去请求，**跟随重定向时不会再过一遍策略**。所以目标站点
+回一个 `302 Location: http://169.254.169.254/latest/meta-data/`，元数据就被取回来了——
+策略只看过你给的那个公网域名。
+
+于是在真正不可信的调用方面前，`block_private_networks = true` 只是**必要条件而非充分
+条件**。要真正挡住，选一条：
+
+- 对这类请求显式传 `allow_redirects=False`，自己逐跳读 `Location` 并校验；
+- 或者把服务端放进一个出网受限的网络命名空间 / 安全组，让内网与元数据地址在**网络层**
+  就不可达——这条最省心，也不依赖应用层有没有漏检。
+
+**打开任一开关后，解析不出的域名会被直接拒绝**（报「无法解析主机 …，为避免绕过 SSRF
+准入已拒绝请求」），而不是放过去让适配器再试——否则 DNS 抖一下就能绕过准入。
+副作用是内网 DNS 不可达时，报错会是 `URLNotAllowedError` 而不是超时，别去查目标站点。
 
 ### `automation_script` 会绕过这一整套
 
@@ -78,6 +114,10 @@ Downloader(host="10.0.0.1", token="<同一串>")
 ```
 
 监听在非回环地址而不鉴权，等于把这台机器的出口 IP 和内网可达性送给任何人。
+
+比对本身是常量时间（`hmac.compare_digest`），而且配了多个令牌时**不会在第一个命中处
+提前返回**——否则"命中的是数组里第几个"会从耗时里漏出来。所以轮换期并存两三个令牌
+不会带来时序侧信道，代价只是每次多比几次。
 
 ### 令牌轮换
 
@@ -172,7 +212,9 @@ IPCLICK_PROXY_AUTH_PASSWORD=...
 IPCLICK_CLUSTER_SECRET=...
 ```
 
-`ipclick init` 生成的 `.env` 是 600 权限，并自动追加到 `.gitignore`。
+`ipclick init` 生成的 `.env` 是 600 权限（POSIX；Windows 上权限由 NTFS ACL 决定，
+`init` 不做额外收紧），并且**在已有 `.gitignore` 时**把 `.env` 追加进去。目录里没有
+`.gitignore` 的话它只打一条提示、**不会替你新建**——这时得自己确认 `.env` 不会被提交。
 
 **机密写进 `ipclick.toml` 仍然生效**——受信环境里图省事是合理的。只是启动时会点名提醒：
 `ipclick.toml` 通常要进版本库，机密会跟着进 git、进备份、进 CI 日志。
@@ -199,7 +241,10 @@ ipclick config-info
 
 - 默认只监听 `127.0.0.1`
 - 无默认口令，不设就随机生成
-- CSRF、`HttpOnly` + `SameSite=Strict`、登录限速
+- CSRF、`HttpOnly` + `SameSite=Strict`、会话 12 小时过期
+- **登录限速：300 秒窗口内 5 次失败即锁定该来源 300 秒**（从触发阈值的那次失败起算完整
+  锁定期，锁定期间正确密码也不放行；登录成功即清零）。这套数值不可配——能配就意味着
+  能被调成形同虚设
 - CSP `default-src 'none'`；**`script-src` 用内联脚本的 sha256 哈希**，
   不是 `'unsafe-inline'`——注入进来的 `<script>` 哈希对不上
   就执行不了。`connect-src 'self'` 把 fetch 限死在本源
@@ -242,10 +287,12 @@ no_sandbox = false                 # 容器里不得不开时，理解代价
 
 [WEB]
 host = "127.0.0.1"                 # 走 SSH 隧道访问
-
-[CLUSTER.status_page]
-host = "127.0.0.1"
 ```
+
+> 集群状态页**没有配置节**（0.5.0 起整节删除，因为当时那三个键没有任何一处代码读——
+> 一个开了没反应的开关比没有这个开关更糟）。它是库 API：`StatusPageServer(...).start(port)`，
+> 默认只监听 `127.0.0.1`。自己起它的时候别把 host 改成 `0.0.0.0`：它会把内网节点地址
+> 和整份拓扑吐出来。
 
 ```bash
 # .env —— 600 权限，不进版本库

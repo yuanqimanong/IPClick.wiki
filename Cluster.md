@@ -18,6 +18,10 @@
 - ✅ 少一跳，不占任何节点的入口带宽
 - ✅ 故障转移在客户端做，最快
 - ❌ 调用方必须能连到**所有**节点
+- ❌ **批量是整批打给同一台**。`batch()` 一次挑一个节点，故障转移的粒度是整批而不是
+  单个任务，中途换节点会把整批重发——所以别指望用一个巨型批次来分散负载
+- ❌ **流式只有建流这一步会转移**。流开始之后断掉不会跨节点续传（那需要 Range 请求
+  才能不重复数据），要断点续传用 `ipclick.resume.download_to_file`
 
 ### 服务端转发（`forward = "on"`）
 
@@ -40,8 +44,9 @@
    环路在协议层就不可能出现，不靠 TTL 计数之类的兜底。
 2. **任意节点都能当入口。** 五台机器可以用**完全相同**的配置 + 相同的 `.env`，
    谁被访问谁就是入口。平时只把流量打给 A，A 挂了直接改指向 B。
-3. **入口自己也干活**（只要它在 `nodes` 里）。子节点全挂时入口会自己兜底，
-   而不是让请求失败。
+3. **入口自己也干活**（只要它在 `nodes` 里，且 `self_id` 识别成功）。子节点全挂时
+   入口会自己兜底——但仅限 `GET` / `HEAD` / `OPTIONS`，写请求宁可报错也不重投，
+   见[健康检查与故障转移](#健康检查与故障转移)。
 4. **流式下载（`stream=True`）不转发**，永远由收到请求的节点自己执行。
    把每个分片再中转一次会让入口带宽翻倍。要让子节点出流量就用客户端分发模式直连它。
 
@@ -60,7 +65,8 @@ failure_threshold = 2     # 连续失败几次摘除
 recovery_threshold = 2    # 连续成功几次加回
 probe_interval = 10       # 探活间隔（秒）
 probe_timeout = 3
-max_failover = 2          # 一次请求最多换几个节点
+max_failover = 2          # 一次请求最多换几个节点（只对 GET/HEAD/OPTIONS 生效）
+allow_remote_install = false    # 允许主控远程装 / 卸本机的可选组件
 
 nodes = [
     { id = "node-101", address = "192.168.1.101:9528", region = "us-east-1", zone = "1a", weight = 100 },
@@ -75,21 +81,38 @@ nodes = [
 
 节点要知道"我是谁"，否则会把请求转给自己、或者永远不给自己派活。
 
-解析顺序：
+解析顺序（**环境变量优先**）：
 
-1. `[CLUSTER].self_id`
-2. 环境变量 `IPCLICK_CLUSTER_SELF_ID` ← **多台机器共用一份配置时用这个**
+1. 环境变量 `IPCLICK_CLUSTER_SELF_ID` ← **多台机器共用一份配置时用这个**。
+   它会**盖掉**文件里的值，这正是"五台机器一份配置"能成立的原因
+2. `[CLUSTER].self_id`
 3. 按 `[SERVER]` 的监听端口 + 本机地址自动识别
 
-识别不出来会打警告，且**本节点只转发不执行任务**——这是安全的降级（不会转给自己造成
-环路），但会白白浪费一台机器的算力，所以别忽略这条警告。
+识别不出来会打警告，后果有两个，第二个更要紧：
+
+- **本节点只转发不执行任务**——这是安全的降级（不会转给自己造成环路），但白白浪费
+  一台机器的算力；
+- **同时丢掉了兜底能力**。子节点全挂时入口不会自己执行，而是直接返回 `UNAVAILABLE`，
+  错误里写着「入口节点未加入执行池」。
+
+`self_id` 写了但不在 `nodes` 里也是同一个下场，同样只有一条 warning，别忽略。
+
+还有一条同源的坑：配了 `IPCLICK_CLUSTER_SECRET` 而 self_id 识别失败时，本节点
+**不接受任何集群内部令牌**，其他节点转发过来全是 `UNAUTHENTICATED`。
 
 ## 集群鉴权
 
 所有节点放**同一个共享密钥**，每台的令牌由它派生：
 
 ```
-token = HMAC-SHA256(secret, "ipclick-node:" + node_id)
+token = base64url(HMAC-SHA256(secret, "ipclick-node:" + node_id)[:24])   # 去掉 = 补齐，32 个字符
+```
+
+取前 24 字节再 base64url 编码，所以结果是固定 32 个字符。没有 CLI 能直接打印它，
+要拿某个节点的令牌就跑：
+
+```bash
+python -c "from ipclick.cluster.tokens import derive_token; print(derive_token('<secret>', 'n1'))"
 ```
 
 ```bash
@@ -125,6 +148,12 @@ refresh_interval = 30    # 0 = 只在启动时解析一次
 
 DNS 模式下扩缩容不用改配置，也不用重启——新 Pod 起来，下一轮解析就带上了。
 
+> ⚠️ **`dns` 只对客户端分发生效。** 服务端转发用的节点池是从**静态 `nodes`** 建起来的，
+> 不会重解析域名；DNS 发现在服务端那一侧只用于 Web 管理端的节点观测和限流分片。
+> 想在服务端转发下用 DNS 发现，目前只能把节点列表显式写出来。
+>
+> 另外 DNS 模式下节点 id 是解析出来的 `host:port`，不是你能自己命名的。
+
 ## 负载均衡
 
 | 策略 | 行为 |
@@ -137,12 +166,26 @@ DNS 模式下扩缩容不用改配置，也不用重启——新 Pod 起来，�
 
 - 探活走 `grpc.health.v1`（免鉴权），间隔 `probe_interval`
 - **连续** `failure_threshold` 次失败才摘除，**连续** `recovery_threshold` 次成功才加回。
-  用连续计数而不是单次判定，是为了避免一次网络抖动就让流量反复横跳
-- 一次请求最多换 `max_failover` 个节点
+  用连续计数而不是单次判定，是为了避免一次网络抖动就让流量反复横跳。
+  **注意这个迟滞只作用于后台探活**——真实请求失败是**一次就摘**（客户端分发下任何传输
+  错误、服务端转发下 `UNAVAILABLE`），然后靠 `recovery_threshold` 次连续探活成功再加回。
+  取舍是：探活是旁路，抖一下无所谓；真实请求失败说明这条路当下真的不通，让下一个请求
+  继续踩上去没有意义
+- 一次请求最多换 `max_failover` 个节点（`max_failover = 2` 就是最多试 3 台）。
+  **但只有 `GET` / `HEAD` / `OPTIONS` 会换**
 
-**什么才算"节点故障"**：只有 gRPC 的 `UNAVAILABLE`（连接压根没建起来）会把节点标记为
-不健康。`DEADLINE_EXCEEDED`、`INVALID_ARGUMENT` 这些**不会**——目标站点慢或者参数写错
-是任务的问题，不是节点的问题。把它们算成节点故障的话，抓一个慢站点就能把整个集群摘空。
+**写请求不做故障转移。** POST / PUT / PATCH / DELETE 碰上节点故障时既不换节点也不本地
+兜底，直接把错误返回给调用方——因为下游可能**已经执行完了、只是回复没赶上**，重投一次
+就是重复下单。要让写请求也有冗余，得由调用方自己判断幂等性后重试。
+
+**"节点故障"分两层，别混起来：**
+
+- **摘除**（标记不健康、后续不再派活）只由 `UNAVAILABLE` 触发——连接压根没建起来。
+- **换节点重试**的范围宽一些：`UNAVAILABLE`、`DEADLINE_EXCEEDED`、`RESOURCE_EXHAUSTED`、
+  `INTERNAL`、`UNKNOWN` 都会换一台再试（仍受上面的方法白名单约束）。
+
+`INVALID_ARGUMENT`、`PERMISSION_DENIED` 两者都不触发——参数写错或被策略拒绝是任务的
+问题，不是节点的问题。把它们算成节点故障的话，抓一个慢站点就能把整个集群摘空。
 
 ## 转发超时
 
@@ -191,12 +234,16 @@ A 挂了就把 host 改成 `10.0.0.2`，不用动任何节点的配置。
 
 ### K8s
 
+K8s 里用**客户端分发**：`[CLUSTER.discovery]` 写在**调用方**那一侧，由
+`ClusterDownloader` 解析 headless Service 直连每个 Pod。Pod 里的服务端什么集群配置都不用。
+
 ```toml
+# 调用方（不是 Pod 里的服务端）
 [GENERAL]
 mode = "cluster"
 
 [CLUSTER]
-forward = "on"
+forward = "off"          # 客户端分发
 
 [CLUSTER.discovery]
 mode = "dns"
@@ -205,16 +252,29 @@ port = 9528
 refresh_interval = 30
 ```
 
-`self_id` 用 downward API 注入 `IPCLICK_CLUSTER_SELF_ID`（一般用 Pod IP 或 Pod 名）。
+> ⚠️ **别把 `forward = "on"` 和纯 DNS 发现配在一起。** 服务端转发要求静态 `nodes` 非空，
+> 只配 discovery 的话转发会**静默退化成本地执行**——日志里连"服务端转发已启用"那一行
+> 都不会有。想在 K8s 里用转发，就得把节点列表显式写出来。
+
+Pod 里的服务端仍然建议注入 `IPCLICK_CLUSTER_SELF_ID`（downward API，一般用 Pod IP
+或 Pod 名），这样链路记录里能看出是哪个 Pod 执行的。
 
 ## 集群状态页
 
-```toml
-[CLUSTER.status_page]
-enabled = false
-port = 9529
-host = "127.0.0.1"      # 默认只监听本机
+**没有配置节，它是库 API：**
+
+```python
+from ipclick import create_client
+from ipclick.cluster.status_page import StatusPageServer
+
+with create_client() as d:
+    StatusPageServer(d.snapshot).start(9529)   # 第二个参数是 host，默认 127.0.0.1
 ```
+
+`port` 是必填的位置参数（没有默认值），`host` 默认 `127.0.0.1`。
+
+> 0.5.0 之前确实有 `[CLUSTER.status_page]` 那三个键，但全项目没有任何一处代码读它们
+> ——一个开了没反应的开关比没有这个开关更糟，所以整节删掉、只留库 API。
 
 只读页面：节点列表、健康状态、请求统计。**不提供任何变更操作**——运维变更请改配置文件，
 网页改配置等于再开一个高价值攻击面。它会暴露内网节点地址与拓扑，所以默认只监听本机；

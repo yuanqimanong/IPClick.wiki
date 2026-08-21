@@ -5,13 +5,43 @@
 **一请求一线程，阻塞 IO。** `[SERVER].max_workers`（默认 100）同时决定三件事：
 
 1. 能同时处理多少个请求
-2. `SendBatch` 的并发度上限 —— 批量**不会**再开一个自己的池，否则总并发会变成
-   `max_workers × 批量数`，把下游打爆
-3. gRPC 的 `maximum_concurrent_rpcs` 设为它的两倍，超出的请求排队而不是无限堆积
+2. `SendBatch` 的并发度上限 —— 批量走的是一个**服务级的专用线程池**（线程名
+   `ipclick-batch`），容量同样取 `max_workers`，所以总并发仍被这一个数字圈住，
+   不会变成 `max_workers × 并发批量数` 把下游打爆
+3. gRPC 的准入上限 `maximum_concurrent_rpcs` 默认取它的 **8 倍**（默认配置下
+   100 × 8 = 800），超出的请求排队而不是无限堆积；对应配置项是
+   `[SERVER].max_concurrent_rpcs = 0`（0 = 派生，也可以显式写一个值）
+
+> 第 3 条在 0.5.0 之前写死成 ×2，于是默认配置下客户端并发一过 200 就会收到
+> `RST_STREAM(REFUSED_STREAM)`，SDK 按 `UNAVAILABLE` 重试两次仍被拒——实测 500 并发
+> 成功率只有 68.7%，而那时服务端 CPU 才用了 1.45 个核。看到旧文档写"两倍"的话，
+> 那是被修掉的版本。
 
 调它之前要知道的：**按 host 限流的等待也占着线程**。`per_host_max_concurrent` 设成 2、
 同时有 200 个请求打向同一个 host 时，198 个线程在排队——其他 host 的请求会跟着饿死。
 两者要一起调。
+
+### 加线程解决不了 GIL
+
+**`max_workers` 只决定"能同时挂多少活"，不决定能用几个核。** 服务端是一请求一线程的
+CPython 进程，实测 16 核机器上单进程只能用出 **1.45 个核**，把 `max_workers` 从 32 调到
+256 对吞吐**没有任何影响**（279.8 / 277.9 QPS，差异在噪声内）。
+
+要用满多核就起多个工作进程：
+
+```toml
+[SERVER]
+processes = 4        # 0 = 按 CPU 核数自动（上限 8）；1 = 单进程（默认）
+```
+
+实测 4 进程把吞吐从 313 QPS 拉到 663 QPS。靠 SO_REUSEPORT 共享同一个端口，分发由内核做，
+对调用方完全透明（仍然只有一个地址一个端口）。
+
+三个前提：**仅 Unix**（Windows 上会打告警并降级成单进程）、**Web 管理端只在 0 号进程起**、
+**内存按进程数线性增长**（每进程各有一份适配器与连接池，浏览器渲染时尤其要算）。
+
+协程模式（`[SERVER].async_mode = true`，实验性、默认关）解决的是另一个维度：它换掉并发
+模型，多进程换掉的是核数上限。**两者不是二选一**——单进程再怎么优化也只能用一个核。
 
 ## 按 host 限流
 
@@ -51,7 +81,15 @@ per_host_burst = 0      # 桶容量；0 = ceil(per_host_qps)，即最多攒一�
 服务端转发模式下任务统一从入口节点进来，**在那一台上算就是全局的**——所以不需要 Redis
 之类的中间件——限流状态就在那一个进程里，不需要外部存储。
 
-客户端分发模式下每台各算各的，实际总量是 `节点数 × 限额`。需要全局精确控制就用转发模式。
+客户端分发模式（`forward = "off"`）下，**QPS 会按存活节点数自动均分**：份额随健康探测
+变化，一台挂了幸存者立刻分到更多，不需要协调者，日志里能看到「集群限流分片：X QPS /
+N 个存活节点 = 本节点 Y QPS」。代价是负载不均时浪费额度——四台里三台闲着，忙的那台
+仍然只能用 1/4。
+
+两条边界要记住：**分片只管 `per_host_qps`**，`per_host_max_concurrent` 仍是每台各算各的；
+**`[SERVER].processes > 1` 时进程之间没有分片**，各进程独立计算。
+
+要精确限流，服务端转发是最省事的形态。
 
 ## 请求压缩
 
@@ -87,7 +125,7 @@ compression_threshold = 1024  # auto 的体积门槛（字节）
 |---|---|
 | 热路径（浏览器已起来） | **200~300 ms** |
 | 冷启动（首次拉起浏览器） | ~1.5 s |
-| 永久性导航错误（域名不存在等） | **0.2 s** |
+| 永久性导航错误（非法 URL / 被禁协议等） | **0.2 s** |
 
 这条路径曾经实测有单次点击耗时 **296 秒**的情况，根因是九处互相叠加的放大器。
 其中影响最大的四个（现在都已处理，列出来是因为自建脚本容易重新踩上）：
@@ -96,8 +134,11 @@ compression_threshold = 1024  # auto 的体积门槛（字节）
    死了就丢弃重建，而不是拿着一个死连接反复超时。
 2. **超时预算一刀切** —— 现在按任务算：冷启动额外给 60s 宽限、常规开销给 15s。
    固定值会让冷启动被误杀、或者热路径等太久。
-3. **永久性导航错误照样重试** —— `ERR_NAME_NOT_RESOLVED`、`ERR_CONNECTION_REFUSED`
-   重试三次还是同样结果，白白多花 16 秒。
+3. **永久性导航错误照样重试** —— `ERR_UNSAFE_PORT`、`ERR_INVALID_URL`、
+   `ERR_UNKNOWN_URL_SCHEME`、`ERR_DISALLOWED_URL_SCHEME`、`ERR_BLOCKED_BY_CLIENT`
+   这类"URL 本身就不该访问"的错误，重试三次还是同样结果，白花 16 秒。
+   注意 `ERR_NAME_NOT_RESOLVED`、`ERR_CONNECTION_REFUSED` **不在**这个名单里——
+   DNS 和连接失败可能是暂时的，照常重试。
 4. **缓存键用的是 `browser` 而不是解析后的引擎** —— `adapter="browser"` 和
    `adapter="camoufox"` 会各自起一个浏览器，内存翻倍。
 
@@ -106,14 +147,18 @@ compression_threshold = 1024  # auto 的体积门槛（字节）
 ```toml
 [BROWSER]
 block_resources = ["image", "media", "font"]   # 默认已开，最有效
-wait_until = "load"                            # 别用 networkidle，除非确实需要
+wait_until = "networkidle"                     # 默认值；抓得全，最坏多花 settle 秒
 max_pages = 4
 headless = true
 ```
 
 - **`block_resources`** 是收益最大的一项。只要 HTML 的话，图片/字体/媒体全是纯浪费。
-- **`wait_until = "networkidle"` 是最大的隐形开销**。页面有 WebSocket、SSE 或定时轮询时
-  网络永远不会静默，每个请求都会耗满 `page_load` 才返回。
+- **`wait_until` 是最影响耗时的一项，默认值是 `networkidle`**。它的经典风险（长连接
+  页面永远等不到静默）已经兜住了：先按 `load` 完成导航，再用 `[BROWSER.timeout].settle`
+  （默认 5 秒）额外等网络空闲，等不到只打一条 warning 并按 load 时的内容返回。所以
+  WebSocket / SSE / 轮询页面最坏多花 5 秒，不会耗满 `page_load`。想省掉这几秒就
+  `settle = 0` 或 `wait_until = "load"`——但要知道代价：`load` 之后才由 JS 填进来的
+  内容会被**静默丢掉**，响应仍是 200、也没有任何报错。
 - **`wait_for_selector` 优于拉长 `wait_for_timeout`** —— 前者一出现就继续。
 
 ## 容量规划
@@ -132,6 +177,15 @@ headless = true
 
 ≤4 GB 内存的机器上用 camoufox 请把 `max_pages` 设成 1~2。超了会开始换页，
 请求从几秒变成几分钟——**看起来完全像卡死，但其实是在换页**。
+
+不想自己算就写 `max_pages = 0`：按**可用内存**推导——单页预算按引擎分（camoufox
+400 MB、Chromium 系 250 MB），给系统留 1 GB 余量，再用 CPU 核数和硬上限 16 封顶，
+至少 1。容器里优先读 cgroup 限额而不是 `/proc/meminfo`：后者报的是宿主机内存，
+照它推导会在 512 MB 的容器里开十几个页面然后被 OOM killer 杀掉，而现象只是
+"容器莫名其妙重启"。
+
+默认仍是 4 而不是 0，因为自动推导会因机器而异，静默改变既有部署的行为不合适。
+`ipclick config-info` 的"页面上限:"一行会显示实际生效值（自动推导时带 auto 标注）。
 
 ### 磁盘
 
@@ -154,9 +208,15 @@ headless = true
 
 退避总和 = `initial_backoff × (1 + exponent + exponent² + …)`，每项封顶 `max_backoff`。
 
-默认值（timeout=300、max_attempts=3、initial=1、exponent=2）下最坏约
-`300 × 4 + (1 + 2 + 4) = 1207` 秒。**客户端的 deadline 要留够，否则会在服务端还在重试时
-就先超时。**
+两组默认值要分开看，混起来算会差五倍：
+
+**SDK 侧**默认 `timeout=60`、`max_retries=3`，最坏约 `60 × 4 + (1+2+4) ≈ 247` 秒。
+客户端 deadline 由 SDK 自己按 `timeout × (max_retries+1) + 30s` 算好（默认 270 秒），
+**不用手动留余量**——你调大 `timeout`，deadline 会跟着涨。
+
+**服务端侧** `[DOWNLOADER].download_timeout = 300` 只在请求**没有显式传** `timeout` 时
+才生效（自己写 gRPC 客户端、不填 `timeout_seconds` 就是这一档）。这时最坏约
+`300 × 4 + 7 = 1207` 秒。
 
 集群转发的默认超时就是按这个公式推的（`任务 timeout × (重试+1) + 15s`），
 浏览器适配器另加冷启动宽限。见[集群](Cluster#转发超时)。
@@ -208,8 +268,8 @@ for resp in d.batch(tasks):
 一次 RPC 发全部，服务端并发执行，**按完成顺序返回**（不是提交顺序）——
 所以必须靠 `request_uuid` 对应，不能靠下标。
 
-并发度受 `max_workers` 约束，且**不会**为批量另开一个池——否则总并发会变成
-`max_workers × 并发批量数`，把下游打爆。
+并发度受 `max_workers` 约束：批量走一个**服务级专用线程池**（`ipclick-batch`），
+容量同样取 `max_workers`，所以总并发不会变成 `max_workers × 并发批量数` 把下游打爆。
 
 批量路径上有两处开销值得知道（都已经处理过，写出来是因为自己实现批量时容易重新踩上）：
 
