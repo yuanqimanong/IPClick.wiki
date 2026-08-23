@@ -379,6 +379,10 @@ with Downloader() as d:
         print(resp.url, resp.status_code)
 ```
 
+提前 `break` 出循环是安全的：那条双向流会被取消，服务端不再继续替你把余下的任务打出去
+（2.0.0 之后修的；此前留下一条半开的流，默认 `timeout=None` 即没有 deadline，
+服务端会一直守着未取走的任务直到连接断开）。
+
 `DownloadTask` 接受和 `request()` 一样的参数，可以每个任务不同：
 
 ```python

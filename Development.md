@@ -158,11 +158,22 @@ src/ipclick/
 ├── multiprocess.py    # 多进程工作模式（SO_REUSEPORT）
 ├── protocols.py       # 跨层协议类型
 ├── limiter.py         # 按 host 的并发与速率闸门（async_limiter.py 是协程版）
-├── trace.py           # 链路记录与 SQLite
+├── trace/             # 链路记录：records / counters / store / recorder 四层
 └── sdk.py / aio.py    # 同步 / 异步客户端
 ```
 
 几处刻意的分层：
+
+- **`trace/` 拆成四个模块。** `records`（一条记录的形状、`[TRACE]` 配置、URL 脱敏）、
+  `counters`（本进程累计计数——它不落盘、不保留单条记录，和链路记录没有共同状态）、
+  `store`（SQLite 建表/迁移/异步写入/保留期/查询，以及库文件的进程认领协议）、
+  `recorder`（门面与全局单例）。公开名字仍从 `ipclick.trace` 导出，
+  `from ipclick.trace import TraceRecord` 这类写法不受影响。
+- **逐跳重定向跟随只有一份实现**（`adapters/redirects.py` 的 `HopFollowingMixin`），
+  由 `curl_cffi` 与 `niquests` 共用。这一层压着 SSRF 准入，分叉过一次就出现过
+  "某条路径不校验"的缺口，所以有用例断言两个适配器解析到的是同一个函数对象。
+  同理 `automation_config` 的解析与等待钳位统一在 `adapters/browser_settings.py`，
+  由两个浏览器适配器共用。
 
 - **`web/server.py` 与 `web/pages/` 分开。** 前者管 HTTP（路由、会话、CSRF、响应头），
   后者管"页面展示什么、提交上来怎么处理"。混在一起的话，每加一页都得往 HTTP 处理器里

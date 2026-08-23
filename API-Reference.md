@@ -80,8 +80,8 @@ d.request(
     allow_redirects: bool = True,
     stream: bool = False,
     impersonate: str | None = None,             # 只有 curl_cffi 支持
-    automation_config: str | None = None,
-    automation_script: str | None = None,       # 页面内 JS
+    automation_config: str | None = None,       # 仅浏览器适配器
+    automation_script: str | None = None,       # 页面内 JS，仅浏览器适配器
     allowed_status_codes: list[int] | None = None,
 ) -> DownloadResponse
 ```
@@ -89,7 +89,14 @@ d.request(
 几处值得单说的：
 
 - **`timeout` 是单次尝试的上限**，不是总时长。带重试时最坏约
-  `timeout × (max_retries + 1) + 退避总和`。
+  `timeout × (max_retries + 1) + 退避总和`。服务端会把它拆成（连接, 读取）两段交给
+  `curl_cffi`，两者之和仍等于这个值，连接段的上限由 `[DOWNLOADER].connect_timeout` 决定。
+- **`automation_config` / `automation_script` 只有浏览器适配器实现**。传给
+  `curl_cffi` / `niquests` 会抛 `ValidationError`——它们不执行 JavaScript。
+  （2.0.0 及更早版本是静默忽略：请求照发、返回一段没跑过脚本的原始 HTML，调用方
+  从结果里看不出参数没生效。）
+- **`files` 不在 gRPC 协议里**，进程内直接传给 `curl_cffi` 会抛 `ValidationError`。
+  要发 multipart 请自行拼好请求体，用 `data=<bytes>` 配上对应的 `Content-Type`。
 - **`verify` 默认 `True`**。0.2.0 之前这里默认 `None`，会被 protobuf 当成"未设置"，
   服务端因而收到 `False`——即默认关闭证书校验。
 - **没有 `files` 参数。** 协议里从来没有这个字段（旧版的 `files=` 一律抛

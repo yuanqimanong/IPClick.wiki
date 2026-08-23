@@ -81,7 +81,16 @@ SDK 还原成 `URLNotAllowedError` 抛出来——`d.get()` 只会把 `Transport
 触发（重定向由浏览器网络栈内部跟随完），所以拦不住请求真的发出去。能做到的是走一遍
 重定向链、发现越界就**拒绝把响应体交回调用方**。读云元数据这类攻击要的就是那段正文，
 掐掉它有实际意义——但带副作用的内网写操作（比如 POST 到内网管理接口）依然会执行。
-DrissionPage 走 CDP，目前还没覆盖。
+
+DrissionPage 走 CDP，**2.0.0 之后的修复把它也纳入了这一层**（在读页面 HTML、跑
+`automation_script` 之前校验落地 URL 与捕获到的响应 URL）。
+
+> ⚠️ **含 2.0.0 在内的所有已发布版本，DrissionPage 这条路完全不做逐跳校验。**
+> 它是四条路径里唯一漏掉的一条，而 Windows 上 `default_engine()` 返回的正是
+> `drissionpage`、`adapter=browser` 也会走到这里——所以一个
+> `302 Location: http://169.254.169.254/` 能把云元数据连同页面一起取回来。
+> 在装上修复版之前，用 DrissionPage 渲染就**不要**把 `[SECURITY]` 当作内网防线，
+> 请在网络层隔离。
 
 所以在真正不可信的调用方面前，用浏览器渲染时 `block_private_networks = true` 仍然只是
 **必要条件而非充分条件**：请把服务端放进一个出网受限的网络命名空间 / 安全组，让内网与

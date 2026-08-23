@@ -121,6 +121,11 @@ compression = ""           # 响应压缩：""/gzip/deflate
 多进程靠 SO_REUSEPORT 共享同一个端口，分发由内核做，对调用方完全透明（仍然只有一个
 地址一个端口）。实测 4 进程 313 → 663 QPS。
 
+> `processes` / `max_concurrent_rpcs` / `max_concurrent_streams` 写成非整数或负数会
+> **直接报 ConfigError 拒绝启动**（2.0.0 之后改的）。此前它们静默回落默认值：
+> `processes = "auto"` 悄悄变成 1，四进程的吞吐就这么没了，而 `config-info` 并不打印
+> `processes`，没有任何察觉的途径。升级后若启动报这个错，说明你的配置一直没生效过。
+
 三个前提要知道：**仅 Unix**（Windows 上会打告警并降级成单进程）、
 **Web 管理端只在 0 号进程起**（否则几个进程抢同一个 Web 端口）、
 **内存按进程数线性增长**（每进程各有一份适配器与连接池，浏览器渲染时尤其要算）。

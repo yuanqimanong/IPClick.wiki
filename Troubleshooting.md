@@ -78,6 +78,26 @@ IPClick 的内部 channel 已经带了 `grpc.enable_http_proxy = 0`，
 
 **这是有意的，不是 bug。** 只监听本机的话可以忽略；监听在别的地址上请看[安全](Security)。
 
+### `.env` 里明明配了令牌，却报"未配置鉴权令牌"
+
+先看 `ipclick config-info`：它会逐项显示每个机密**来自哪里**（环境变量 / 配置文件 /
+未配置）。如果它说"未配置"而你确信写了，检查 `.env` 的**第一行**是不是就是那一项。
+
+带 BOM 的 `.env`（Windows 记事本另存为 "UTF-8"、PowerShell 的 `Set-Content` 默认都会加）
+在 2.0.0 及更早版本上会让**第一个变量**变成 `﻿IPCLICK_AUTH_TOKEN` 而静默失效。
+随包 `ipclick init` 生成的模板第一行是注释，BOM 被那行吸收掉，所以只有手写的 `.env`
+会踩到。规避办法：把文件另存为"UTF-8（无 BOM）"，或在第一行放一句注释。
+2.0.0 之后按 `utf-8-sig` 读取，BOM 不再有影响。
+
+### 对单个 worker 发 SIGTERM，整个集群都停了
+
+`[SERVER].processes > 1` 时，2.0.0 及更早版本上对某一个 worker 发 SIGTERM
+（滚动重启、supervisor 停单个进程）会连带打掉其余 worker：那个 worker 的停机异常会逃到
+它从父进程继承来的启动清理逻辑里，对着自己的兄弟进程发 SIGTERM，父进程再把这次退出
+判定为"意外"收掉剩下的。日志里能看到一句明显不该出现的
+`启动第 N 个 worker 失败，正在收掉已启动的 M 个`。
+规避办法：只对**父进程**发信号（它会正常广播给所有 worker）。2.0.0 之后已修复。
+
 ## 请求
 
 ### `-1` 加一句连接错误
@@ -356,12 +376,22 @@ d.get(url)                       # 要指纹伪装就用默认的 curl_cffi
 
 打开 debug 日志（**会打完整请求内容，包括头和 cookie**）：
 
+```bash
+ipclick run -v                   # 最省事的一次性开法
+```
+
+或者写进配置 / 环境变量（要长期开着就用这两个）：
+
 ```toml
 [GENERAL]
 debug = true
 ```
 
 或者 `IPCLICK_LOG_LEVEL=debug`。
+
+> `run -v` 在**含 2.0.0 在内的已发布版本里是个空开关**：服务端在构造时会按同一个
+> logger 名再初始化一次日志、把级别换回 `[LOG].level`，于是 `-v` 只对建 server 之前
+> 那两行生效。那些版本上只有 `[GENERAL].debug` 或 `IPCLICK_LOG_LEVEL` 管用。
 
 开 issue 时请附上：
 

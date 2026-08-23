@@ -22,7 +22,7 @@
 | 部署 | `run -w` | 顺带起 Web 管理端（登录信息打到控制台） | `--web-port`、`--web-host`、`--web-lan` | `ipclick run -w --web-lan --web-port 8080` |
 | 部署 | `health` | `grpc.health.v1` 探活。健康退 0，否则 1 | `--host`、`-p`、`-c`、`--service`、`--timeout`（5s） | `ipclick health -p 50051` |
 | 部署 | `config-info` | 给人看的一屏配置摘要 | `-c` | `ipclick config-info` |
-| 调用 | `status` | 服务端在不在 + 这台机器能干什么 | `--probe-nodes`、`-c`、`--host`、`-p`、`--timeout`、`-J`（`--token` 存在但不生效：健康检查免鉴权，节点探测用 `[CLUSTER].secret` 派生令牌） | `ipclick status --probe-nodes -J` |
+| 调用 | `status` | 服务端在不在 + 这台机器能干什么 | `--probe-nodes`、`-c`、`--host`、`-p`、`--timeout`、`-J`。**不接受 `--token`**：健康检查免鉴权，节点探测用 `[CLUSTER].secret` 派生令牌，令牌在这里无从生效 | `ipclick status --probe-nodes -J` |
 | 调用 | `fetch URL` | 通过服务端发一次请求 | 见[下节](#fetch-的选项分四组) | `ipclick fetch https://example.com -J` |
 | 调用 | `trace list` | 列最近的请求记录 | `-n` 条数、`--offset`、`--status`、`--adapter`、`-k` URL 关键字、`--since` 小时、`-c`、`-p` | `ipclick trace list -n 50 --status error --since 24` |
 | 调用 | `trace stats` | 成功率、耗时、按天趋势、站点排行 | `--days`（7）、`--top`（10）、`-c`、`-p` | `ipclick trace stats --days 30 --top 20` |
@@ -108,7 +108,7 @@ SSRF 准入、按 host 限流、以及 `forward = "on"` 的服务端转发都照
 | `-c, --config PATH` | 配置文件路径，默认找当前目录的 `ipclick.toml` |
 | `--host TEXT` | 服务端地址，默认取配置（`[::]` / `0.0.0.0` 会当成 `127.0.0.1`） |
 | `-p, --port INTEGER` | 服务端端口，默认取配置 |
-| `--token TEXT` | gRPC 鉴权令牌，覆盖 `IPCLICK_AUTH_TOKEN` 与配置文件 |
+| `--token TEXT` | gRPC 鉴权令牌，覆盖 `IPCLICK_AUTH_TOKEN` 与配置文件。**只有 `fetch` 有这个选项**——它是唯一真正把令牌发出去的命令 |
 
 **请求长什么样**
 
