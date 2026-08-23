@@ -123,9 +123,9 @@ compression = "gzip"       # 响应压缩：gzip（默认）/ deflate；不压�
 地址一个端口）。实测 4 进程 313 → 663 QPS。
 
 > `processes` / `max_concurrent_rpcs` / `max_concurrent_streams` 写成非整数或负数会
-> **直接报 ConfigError 拒绝启动**（2.0.0 之后改的）。此前它们静默回落默认值：
-> `processes = "auto"` 悄悄变成 1，四进程的吞吐就这么没了，而 `config-info` 并不打印
-> `processes`，没有任何察觉的途径。升级后若启动报这个错，说明你的配置一直没生效过。
+> **直接报 ConfigError 拒绝启动**，不会静默回落默认值。静默回落的话，
+> `processes = "auto"` 就悄悄变成 1、四进程的吞吐白丢，而 `config-info` 并不打印
+> `processes`，没有任何察觉的途径。
 
 三个前提要知道：**仅 Unix**（Windows 上会打告警并降级成单进程）、
 **Web 管理端只在 0 号进程起**（否则几个进程抢同一个 Web 端口）、
@@ -143,10 +143,8 @@ compression = "gzip"       # 响应压缩：gzip（默认）/ deflate；不压�
 2. `SendBatch` 的并发度上限。批量**有**自己的线程池（线程名 `ipclick-batch`），
    但容量同样取 `max_workers`，所以总并发不会变成 `max_workers × 批量数` 把下游打爆
 3. gRPC 的 `maximum_concurrent_rpcs` 默认取它的 **8 倍**（即 `max_concurrent_rpcs = 0`
-   时），超出的请求排队而不是无限堆积；也可以显式写一个值
-
-> 第 3 条在 0.5.0 之前是 ×2，实测 500 并发下成功率掉到 68.7%（症状是客户端收到
-> `RST_STREAM(REFUSED_STREAM)`）才改成 ×8。看到旧文档写"两倍"的话，那是被修掉的版本。
+   时），超出的请求排队而不是无限堆积；也可以显式写一个值，但**不能小于 `max_workers`**
+   ——那样线程池永远喂不满，会直接报 `ConfigError` 拒绝启动
 
 按 host 限流的等待也占着线程，所以 `per_host_max_concurrent` 设得很小时，
 `max_workers` 要留够余量。见[性能](Performance#按-host-限流)。
@@ -214,7 +212,7 @@ output = "logs/"            # 以斜杠结尾 = 写进这个**目录**，文件�
 > **第三种写法容易踩坑，这里专门处理过。** 以 `/` 结尾、或指向一个已存在的目录，
 > 都视为目录。否则 `output = "logs/"` 会被当成"缺扩展名的文件名"，`logs` 被改写成
 > 同级的 `logs.log`，而 `logs/` 目录里空空如也——**且不报任何错**，用户以为配好了，
-> 真出问题时找不到日志在哪。填明确文件名的行为不变。
+> 真出问题时找不到日志在哪。填明确文件名时不受这条规则影响，照常按文件处理。
 
 **`[LOG].format` 的坑**：底层是 loguru，占位符是 `{time}` / `{level}` / `{message}`
 这种花括号写法，**不是**标准库 logging 的 `%(asctime)s`。写成后者的话 loguru 会把它当
@@ -250,7 +248,7 @@ sqlite_path = "ipclick-trace.{port}.db"   # -> ipclick-trace.9528.db
 output = "logs/{port}/app.log"            # 占位符在路径中间也行
 ```
 
-`[WEB].port` 则补了命令行覆盖（gRPC 端口一直有 `--port`，Web 端此前没有）：
+`[WEB].port` 也能从命令行覆盖——gRPC 端口用 `--port`，Web 端口用 `--web-port`：
 
 ```bash
 ipclick run --port 9528 --web-port 9531 -w

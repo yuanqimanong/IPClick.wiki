@@ -93,16 +93,14 @@ d.request(
   `curl_cffi`，两者之和仍等于这个值，连接段的上限由 `[DOWNLOADER].connect_timeout` 决定。
 - **`automation_config` / `automation_script` 只有浏览器适配器实现**。传给
   `curl_cffi` / `niquests` 会抛 `ValidationError`——它们不执行 JavaScript。
-  （2.0.0 及更早版本是静默忽略：请求照发、返回一段没跑过脚本的原始 HTML，调用方
-  从结果里看不出参数没生效。）
-- **`files` 不在 gRPC 协议里**，进程内直接传给 `curl_cffi` 会抛 `ValidationError`。
-  要发 multipart 请自行拼好请求体，用 `data=<bytes>` 配上对应的 `Content-Type`。
-- **`verify` 默认 `True`**。0.2.0 之前这里默认 `None`，会被 protobuf 当成"未设置"，
-  服务端因而收到 `False`——即默认关闭证书校验。
-- **没有 `files` 参数。** 协议里从来没有这个字段（旧版的 `files=` 一律抛
-  `NotImplementedError`），删掉它只是把 API 说实话。要上传文件请自己拼好 multipart 体，
-  用 `data=<bytes>` 加 `Content-Type: multipart/form-data; boundary=...` 发出去——
-  `data` 现在是 bytes 字段，任意二进制都能原样送达。
+  报错而不是静默忽略是刻意的：静默忽略的话请求照发、返回一段没跑过脚本的原始 HTML，
+  调用方从结果里看不出参数根本没生效。
+- **没有 `files` 参数**，gRPC 协议里也没有这个字段；进程内直接传给 `curl_cffi`
+  会抛 `ValidationError`。要上传文件请自己拼好 multipart 体，用 `data=<bytes>` 加
+  `Content-Type: multipart/form-data; boundary=...` 发出去——`data` 是 bytes 字段，
+  任意二进制都能原样送达。
+- **`verify` 默认 `True`**，即默认校验证书。协议里它是显式 presence 的
+  `optional bool`，所以"显式传 `False`"和"没传"分得开，服务端对"没传"按 `True` 处理。
 - **`impersonate` 只有 `curl_cffi` 支持。** 别的适配器收到会**报错**而不是忽略——
   静默忽略的话你以为伪装开着，实际裸奔。用 `curl_cffi` 而不传时，SDK 会自动填
   `impersonate="chrome"`。
@@ -338,7 +336,7 @@ ipclick config-info [-c FILE]
 | 命令 | 干什么 |
 |---|---|
 | `init` | 生成配置。`.env` 是 600 权限并自动加进 `.gitignore` |
-| `run` | 起服务端。`-w` 同时起 Web 管理端并把登录信息打到控制台；`--web-port` 覆盖 `[WEB].port`（默认 9527，0.4 那会儿是 9530）；同目录起多实例时必须岔开，否则第二个起不来 |
+| `run` | 起服务端。`-w` 同时起 Web 管理端并把登录信息打到控制台；`--web-port` 覆盖 `[WEB].port`（默认 9527）；同目录起多实例时必须岔开，否则第二个起不来 |
 | `health` | 查 `grpc.health.v1` 状态，脚本里做探针用 |
 | `config-info` | **显示什么真生效了** —— 排查配置问题的第一步 |
 
@@ -373,7 +371,7 @@ message PingResp {
 
 `auth_required` 单独一位是必要的：探测成功本身分不清"我的令牌对"和"它根本不验"。
 
-对不认识 `Ping` 的旧节点调它会返回 `UNIMPLEMENTED`——但能走到方法查找这一步，说明鉴权
+对端版本过旧、不认识 `Ping` 时会返回 `UNIMPLEMENTED`——但能走到方法查找这一步，说明鉴权
 拦截器已经放行了，所以那**恰恰证明令牌是对的**。调用方应当据此区分，而不是当成失败。
 Web 管理端的[「测试连接」](Web-Console#测试连接)就是这么处理的。
 
@@ -387,8 +385,10 @@ Web 管理端的[「测试连接」](Web-Console#测试连接)就是这么处理
 - **移除的字段号进 `reserved`**，不复用。旧客户端发来时不会被误解成别的字段。
 - **移除的适配器枚举值标 `deprecated` 而不是删掉**，所以旧客户端传 `HTTPX` 时能得到
   "已移除，请改用 niquests"这样一句有用的话，而不是"未知枚举值"。
-- **`optional` 显式 presence** 用来区分"没传"和"传了默认值"——`verify` 那个 bug
-  就是这个区别没处理好造成的。
+- **`optional` 显式 presence** 用来区分"没传"和"传了默认值"。`verify_ssl`、
+  `allow_redirects`、`stream` 这类布尔字段少了它就分不清"显式传 `false`"和"没传"，
+  服务端只能把两者一律当成 `false`；有了 presence，服务端才能只对"没传"套用自己的
+  默认值（`verify_ssl` 未设置时按 `true` 处理）。
 
 ## 下一步
 

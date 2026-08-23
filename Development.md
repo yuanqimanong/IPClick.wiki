@@ -105,8 +105,9 @@ uv run python src/ipclick/dto/proto/generate.py
 枚举值标 `deprecated` 而不是删掉，是为了让老客户端传 `HTTPX` 时能得到
 "已移除，请改用 niquests"这样一句有用的话，而不是"未知枚举值"。
 
-需要区分"没传"和"传了默认值"时用 `optional`（显式 presence）——
-`verify` 默认值那个 bug 就是这个区别没处理好造成的。
+需要区分"没传"和"传了默认值"时用 `optional`（显式 presence）——`verify_ssl`、
+`allow_redirects`、`stream` 这类布尔字段少了它就分不清"显式传 `false`"和"没传"，
+服务端只能把两者一律当成 `false`，"未设置时按 `true` 处理"这种默认值就无从实现。
 
 ## 项目结构
 

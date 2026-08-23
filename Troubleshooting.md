@@ -81,29 +81,32 @@ IPClick 的内部 channel 已经带了 `grpc.enable_http_proxy = 0`，
 ### `.env` 里明明配了令牌，却报"未配置鉴权令牌"
 
 先看 `ipclick config-info`：它会逐项显示每个机密**来自哪里**（环境变量 / 配置文件 /
-未配置）。如果它说"未配置"而你确信写了，检查 `.env` 的**第一行**是不是就是那一项。
+未配置）。如果它说"未配置"而你确信写了，按这三条查：
 
-带 BOM 的 `.env`（Windows 记事本另存为 "UTF-8"、PowerShell 的 `Set-Content` 默认都会加）
-在 2.0.0 及更早版本上会让**第一个变量**变成 `﻿IPCLICK_AUTH_TOKEN` 而静默失效。
-随包 `ipclick init` 生成的模板第一行是注释，BOM 被那行吸收掉，所以只有手写的 `.env`
-会踩到。规避办法：把文件另存为"UTF-8（无 BOM）"，或在第一行放一句注释。
-2.0.0 之后按 `utf-8-sig` 读取，BOM 不再有影响。
+- **`.env` 只从启动服务的那个工作目录读，不向上递归。** 在别的目录 `ipclick run`，
+  仓库根目录那份 `.env` 就不参与，见[配置体系 · 优先级](Configuration#优先级高--低)。
+- **值留空等于没配。** 空串和只有空白的值都按"未配置"处理（机密值读进来会先 `strip()`）。
+- **同名的真实环境变量压过 `.env`**，所以 `config-info` 显示"环境变量"而值不对时，
+  要改的是那个变量而不是 `.env`。（反过来，环境变量是空串时不算已设置，`.env` 照样生效。）
+
+**BOM 不是原因**：`.env` 按 `utf-8-sig` 读取，Windows 记事本另存为 "UTF-8"、
+PowerShell 的 `Set-Content` 默认加上的那个 BOM 会被吃掉，第一个变量不会因此变成
+`﻿IPCLICK_AUTH_TOKEN` 这种带不可见前缀的名字而静默失效。所以带 BOM 的文件可以直接用，
+不必特意另存为"UTF-8（无 BOM）"。
 
 ### 对单个 worker 发 SIGTERM，整个集群都停了
 
-`[SERVER].processes > 1` 时，2.0.0 及更早版本上对某一个 worker 发 SIGTERM
-（滚动重启、supervisor 停单个进程）会连带打掉其余 worker：那个 worker 的停机异常会逃到
-它从父进程继承来的启动清理逻辑里，对着自己的兄弟进程发 SIGTERM，日志里能看到一句
-明显不该出现的 `启动第 N 个 worker 失败，正在收掉已启动的 M 个`。**这个具体机制
-2.0.0 之后已修复**：worker 子进程现在有一道硬边界，自己的 `SystemExit` 只会让自己
-退出，不会再牵连兄弟进程、也不会再打出那条误导性日志。
-
-**但顶层症状本身是按设计保留的，不要指望它消失**：父进程的监控循环只有在**它自己**
+`[SERVER].processes > 1` 时对某一个 worker 发 SIGTERM（滚动重启、supervisor 停单个进程）
+会连带停掉整队，**这是按设计的，不要指望它消失**：父进程的监控循环只有在**它自己**
 收到 SIGINT/SIGTERM 时，才会把随后发生的子进程退出当成"预期之内"并正常广播停机；
 如果你直接对某一个 worker 子进程的 PID 发 SIGTERM 而不是发给主/父进程，那个 worker
 会正常退出（退出码 0），但父进程因为自己没收到信号，仍会把这次退出判定为"意外"，
 进而摘掉并终止其余所有 worker、抛出异常——这是"一台不对就全队一起停"的故障处理设计，
 模块里也没有单个 worker 重启的逻辑，不是待修的 bug。
+
+被信号打掉的那个 worker 不会自己再去牵连别人：worker 子进程有一道硬边界，它自己的
+`SystemExit` 只让自己退出。所以日志里出现 `启动第 N 个 worker 失败，正在收掉已启动的
+M 个` 时，说明是真的 fork 失败在收尾，不要往这个症状上套。
 
 规避办法：**只对主/父进程（或整个进程组）发信号**，它会正常广播给所有 worker；
 不要直接对某个 worker 子进程的 PID 发信号。
@@ -236,8 +239,8 @@ with Downloader(host="10.0.0.1") as d:
   指向同一个地址，自动识别不敢猜，只能显式指定。
 
 顺带一条同源的坑：配了 `IPCLICK_CLUSTER_SECRET` 但 self_id 识别不出来时，本节点
-**不接受任何集群内部令牌**（其他节点转发过来全是 `UNAUTHENTICATED`）。0.7.0 起这种
-情况会单独打一条点名 `[CLUSTER].self_id` 的告警。
+**不接受任何集群内部令牌**（其他节点转发过来全是 `UNAUTHENTICATED`）。这种情况会
+单独打一条点名 `[CLUSTER].self_id` 的告警。
 
 ```bash
 IPCLICK_CLUSTER_SELF_ID=n1
@@ -399,14 +402,10 @@ debug = true
 
 或者 `IPCLICK_LOG_LEVEL=debug`。
 
-> `run -v` 现在会对整个进程生效：verbose 标志会一路传到 `IPClickServer`
+> `run -v` 对整个进程生效：verbose 标志会一路传到 `IPClickServer`
 > （fork 出的每个 worker 各自初始化时也带着这个值），并参与服务端真正生效的那次
-> 日志初始化，把级别强制为 DEBUG，而不只是临时生效。
->
-> 早期版本（**含 2.0.0**）上这里曾是个空开关：服务端在构造时会按同一个 logger 名
-> 再初始化一次日志、把级别换回 `[LOG].level`，于是 `-v` 只对建 server 之前那两行
-> 生效，之后整个进程都退回 INFO；那些版本上只有 `[GENERAL].debug` 或
-> `IPCLICK_LOG_LEVEL` 管用。这个问题已经修复。
+> 日志初始化，把级别强制为 DEBUG——服务端构造时会按同一个 logger 名重新初始化一次日志，
+> `-v` 参与的正是这一次，所以级别不会在建完 server 之后又退回 `[LOG].level`。
 
 开 issue 时请附上：
 
