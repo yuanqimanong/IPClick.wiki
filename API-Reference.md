@@ -132,6 +132,10 @@ d.batch(tasks: Iterable[DownloadTask], timeout: float | None = None) -> Iterator
 一次 RPC 发全部，服务端并发执行，**按完成顺序返回**——必须靠 `request_uuid` 对应，
 不能靠下标。并发度受服务端 `max_workers` 约束。
 
+`request_uuid` 不会自动帮你配对：`DownloadTask.uuid` 默认是空字符串，真正的 uuid
+只在发送时生成，不会回写到你手上的对象。要用它对应结果，就必须在构造每个
+`DownloadTask` 时自己显式传 `uuid=`（例如 `str(uuid_utils.uuid7())`）。
+
 ### 异步
 
 ```python

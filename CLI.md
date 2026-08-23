@@ -192,8 +192,8 @@ IPCLICK_CLUSTER_SECRET        集群共享密钥
 
 正好这六项，`ipclick -e env` 生成的模板与 `config-info` 审计的来源都是这一份清单。
 
-非机密的部署参数（`IPCLICK_HOST` / `PORT` / `MAX_WORKERS` / `MODE` / `LOG_LEVEL` /
-`CLUSTER_SELF_ID`）也能走环境变量，但刻意不预置在 `.env` 模板里——那份文件只放机密，
+非机密的部署参数（`IPCLICK_HOST` / `IPCLICK_PORT` / `IPCLICK_MAX_WORKERS` / `IPCLICK_MODE` /
+`IPCLICK_LOG_LEVEL` / `IPCLICK_CLUSTER_SELF_ID`）也能走环境变量，但刻意不预置在 `.env` 模板里——那份文件只放机密，
 混进普通配置项就会让人忘记它不该进版本库。
 
 ```bash

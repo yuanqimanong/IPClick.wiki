@@ -109,9 +109,10 @@ port = 9528
 max_workers = 100          # gRPC 线程池大小
 processes = 1              # 工作进程数。0 = 按核数自动（上限 8）；仅 Unix
 max_concurrent_rpcs = 0    # 准入上限（能排多长的队）。0 = max_workers × 8
-max_concurrent_streams = 0 # 单条 HTTP/2 连接上的并发流上限。0 = 用 gRPC 默认
+max_concurrent_streams = 0 # 单条 HTTP/2 连接上的并发流上限。0 = 跟随 max_concurrent_rpcs，
+                            # 且不低于 100（IPClick 自己算出来的，不是 gRPC 的内部默认值）
 async_mode = false         # 换成 grpc.aio 协程服务端（实验性）
-compression = ""           # 响应压缩：""/gzip/deflate
+compression = "gzip"       # 响应压缩：gzip（默认）/ deflate；不压缩则写 none（off/no/identity 同义）
 ```
 
 ### `processes` —— 想用满多核就得调它

@@ -11,7 +11,8 @@ Web 管理端的「请求流」和统计就是看这个。
 [TRACE]
 memory_size = 500              # 内存里保留最近多少条；0 = 关掉内存缓冲
 sqlite_enabled = false         # 落盘。开了才能查历史与跨天统计
-sqlite_path = "ipclick-trace.{port}.db"   # {port} = 运行时实际监听端口，见下
+sqlite_path = "ipclick-trace.db"   # 默认值，不带 {port}；同目录起多实例时可自己
+                                    # 改成 "ipclick-trace.{port}.db" 按端口分开，见下
 retention_days = 30            # 超期每小时清理一次；0 = 永久保留
 only_errors = false            # 只记失败的
 queue_size = 5000              # 写队列容量。最小 100，写小了会告警并回落到 5000
@@ -31,8 +32,7 @@ SQLite 默认关，是因为多数人只需要"刚才发生了什么"，不该�
 文件。要用 Web 端查历史就打开它。
 
 > **`{port}` 占位符（0.4）。** 同一目录用 `--port` 起多个实例时，这一项不岔开会让
-> 多个进程**静默**写同一个库——不报错、不提示，链路记录混在一起，界面上完全看不出来，
-> 用户以为在看单个实例的数据。`{port}` 会被替换成运行时实际生效的端口
+> 多个进程写同一个库，链路记录会混在一起。`{port}` 会被替换成运行时实际生效的端口
 > （`--port` 覆盖之后的那个）。`[LOG].output` 同样支持。详见
 > [配置体系](Configuration#同一目录起多个实例port-占位符)。
 >
@@ -87,8 +87,10 @@ SQLite 写失败（磁盘满、权限、文件损坏）会把 sink 标记为 `fa
 - **WAL 模式** + `synchronous = NORMAL` —— 读写不互相阻塞
 - **批量提交** —— 不是一条一次事务
 - **`auto_vacuum = INCREMENTAL`** —— 保留期清理后能真正把空间还给文件系统。
-  注意这个 PRAGMA **只在建库时生效**，已有的库改不了（要 `VACUUM` 重建）
-- **专门的失败索引** —— `WHERE status_code < 0 OR status_code >= 400` 的部分索引，
+  这个 PRAGMA 本身只在建库时生效，但**每次启动都会自动检测并转换**：已有库若还没
+  开启且体积 ≤256 MB，会自动跑一次 `VACUUM` 补上。只有超过 256 MB 的库才会跳过
+  自动转换（并打一条日志），需要手工执行一次 `VACUUM`
+- **专门的失败索引** —— `WHERE status_code < 200 OR status_code >= 400` 的部分索引，
   查失败请求不用全表扫
 - **自动迁移** —— 旧版本建的库会补上新增列，不用手动处理
 
@@ -141,6 +143,16 @@ r.stats(days=30)
 #   "top_hosts": [...],     # 目标站点排行
 # }
 ```
+
+`process` 里除了上面这些，还有两组容易被忽略的字段：
+
+- **`in_flight` / `peak_in_flight`** —— 当前正在执行、尚未返回的请求数，以及本次
+  启动以来的峰值。总览页和请求流页都会显示这两个数字。
+- **`retries` / `rejected`** —— 按"原因"字符串分类的累计次数，key 是原因本身：
+  适配器重试的 `browser:status_code`、`browser:exception`（来自重试逻辑），
+  准入阶段拒绝的 `unauthenticated`（鉴权失败）、以及按错误分类给出的其他标签
+  （如 `failed_precondition`、`invalid_argument`）。这两组目前只能通过 `stats()`
+  取到，页面上没有单独的展示位。
 
 两层的分工要分清：**`process` 是本进程从启动至今的实时计数**（重启就归零，也不跨节点），
 **`window` / `daily` / `top_hosts` 才是落盘数据的聚合**。只看 `process` 会把"刚重启过"

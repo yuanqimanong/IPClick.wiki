@@ -27,9 +27,13 @@ allowlist = []
 拦截云厂商实例元数据地址。这是 SSRF 最典型的目标——一次请求就能拿到实例的 IAM 凭据。
 **没有正当的代理用途，建议保持开启。**
 
-名单是三个字面地址：`169.254.169.254`（AWS / GCP / Azure）、`100.100.100.200`（阿里云）、
-`fd00:ec2::254`（AWS IPv6）。`block_private_networks` 覆盖整个 link-local 段，
-所以开了它等于连带覆盖这三个。
+它自己就会拦掉整个链路本地段——IPv4 `169.254.0.0/16`、IPv6 `fe80::/10`，这一步与
+`block_private_networks` 是否打开无关，默认开着就生效。`169.254.169.254`
+（AWS / GCP / Azure）正落在这个段里，靠这条规则挡住；另外还硬编码了两个不在链路本地段
+的字面地址：`100.100.100.200`（阿里云，在 100.64.0.0/10 CGNAT 里）、`fd00:ec2::254`
+（AWS IPv6 IMDS，在 fc00::/7 ULA 里）。换句话说，默认配置已经连带挡住了同段内其它用途
+的地址——比如 AWS ECS/Fargate 的任务角色凭据端点 `169.254.170.2` / `169.254.170.23`——
+不需要打开 `block_private_networks` 才覆盖。
 
 ### `block_private_networks`（默认关）
 
@@ -82,15 +86,11 @@ SDK 还原成 `URLNotAllowedError` 抛出来——`d.get()` 只会把 `Transport
 重定向链、发现越界就**拒绝把响应体交回调用方**。读云元数据这类攻击要的就是那段正文，
 掐掉它有实际意义——但带副作用的内网写操作（比如 POST 到内网管理接口）依然会执行。
 
-DrissionPage 走 CDP，**2.0.0 之后的修复把它也纳入了这一层**（在读页面 HTML、跑
-`automation_script` 之前校验落地 URL 与捕获到的响应 URL）。
-
-> ⚠️ **含 2.0.0 在内的所有已发布版本，DrissionPage 这条路完全不做逐跳校验。**
-> 它是四条路径里唯一漏掉的一条，而 Windows 上 `default_engine()` 返回的正是
-> `drissionpage`、`adapter=browser` 也会走到这里——所以一个
-> `302 Location: http://169.254.169.254/` 能把云元数据连同页面一起取回来。
-> 在装上修复版之前，用 DrissionPage 渲染就**不要**把 `[SECURITY]` 当作内网防线，
-> 请在网络层隔离。
+DrissionPage 走 CDP，同样纳入了这一层——在读页面 HTML、跑 `automation_script` 之前
+校验落地 URL 与捕获到的响应 URL，和其余三条路径打平。（这条路径曾经完全不做逐跳
+校验，含 2.0.0 版本，是四条路径里唯一漏掉的一条——Windows 上 `default_engine()`
+默认返回的正是 `drissionpage`，一个 `302 Location: http://169.254.169.254/`
+就足以把云元数据连同页面一起取回来。该问题已在后续修复中解决。）
 
 所以在真正不可信的调用方面前，用浏览器渲染时 `block_private_networks = true` 仍然只是
 **必要条件而非充分条件**：请把服务端放进一个出网受限的网络命名空间 / 安全组，让内网与
@@ -264,8 +264,9 @@ ipclick config-info
 - CSP `default-src 'none'`；**`script-src` 用内联脚本的 sha256 哈希**，
   不是 `'unsafe-inline'`——注入进来的 `<script>` 哈希对不上
   就执行不了。`connect-src 'self'` 把 fetch 限死在本源
-- **从不显示任何机密**。「生成凭据」也不破这条：生成的值只在那一次响应里出现，
-  服务端不保存、不写进任何文件
+- **从不显示任何机密**。「生成凭据」也不破这条：生成的值只在那一次响应里出现；
+  服务端不落盘持久化，只在内存里保留到你把它取走一次为止（最多缓存 8 个，
+  被更晚生成的顶掉）
 - **安全边界不可从网页修改** —— `[SECURITY]` 全部、Web 自己的凭据、集群密钥、
   `allow_scripts`。攻破 Web 登录不该等于能关掉 SSRF 防护
 

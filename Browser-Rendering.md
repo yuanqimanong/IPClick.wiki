@@ -90,6 +90,10 @@ settle = 5                     # wait_until = "networkidle" 时，load 之后额
 WebSocket / SSE / 定时轮询的页面最坏就是多花 5 秒，不会失败也不会卡满 30 秒。
 想省掉这几秒：把 `settle` 设 0，或把 `wait_until` 改回 `load`。
 
+> **DrissionPage 不支持这套 `wait_until` / `networkidle` 两段式等待。** 它没有 settle 阶段，
+> 页面何时算加载完全由 DrissionPage 自身的 `tab.get()` 超时决定，`[BROWSER].wait_until` 对它
+> 不生效——而 DrissionPage 正是 Windows 上的默认引擎。
+
 ### `block_resources` —— 最有效的提速手段
 
 只要 HTML 的话，拦掉图片、字体、媒体能省掉大量时间和带宽。默认已经拦了这三类。
@@ -112,7 +116,8 @@ camoufox 上有效**——那三个按 Playwright 的 `resource_type` 精确拦�
 chromium 系 250 MB——再给系统留 1 GB，硬上限 16。容器里优先读 cgroup 的内存限制而不是
 `/proc/meminfo`，否则会按宿主机的内存算出一个远超容器配额的数字。
 
-按内存而不是按核数，是因为这里的瓶颈从来是内存：页面开到换页的机器，CPU 往往还很闲。
+取的是内存预算、CPU 核数与硬上限三者的最小值，不是只看内存：`resolve_max_pages()` 把
+按内存算出的页数和 `os.cpu_count()` 一起送进 `min()`，避免页面数超过机器能并行跑的核数。
 
 > 这一项**只对 playwright / patchright / camoufox 生效**。DrissionPage 固定串行，
 > 一次只渲染一个页面，调它没有任何效果。
@@ -182,6 +187,8 @@ d.get(url, adapter="browser", automation_config=json.dumps({
    而不是拿着一个死连接反复超时。
 2. **超时预算随任务算**：冷启动额外给 60s 宽限、常规开销给 15s，
    不再用一个固定值同时套在冷热两条路径上。
+   （以上两项是 playwright / patchright / camoufox 专属。DrissionPage 复用浏览器前不检查
+   `is_connected()`，超时预算固定是 `page_timeout + script_timeout + 60`，没有冷热区分。）
 3. **永久性导航错误不重试**：`ERR_UNSAFE_PORT`、`ERR_INVALID_URL`、
    `ERR_UNKNOWN_URL_SCHEME`、`ERR_DISALLOWED_URL_SCHEME`、`ERR_BLOCKED_BY_CLIENT`
    ——都是"这个 URL 本身就不该访问"，重试三次还是同样的结果。

@@ -127,8 +127,9 @@ with Downloader() as d:
     )
 ```
 
-`method` 可以传 `HttpMethod` 枚举或字符串（`"POST"`）。完整参数表见
-[API 参考](API-Reference#request--完整参数)。
+`method` 必须传 `HttpMethod` 枚举成员（如 `HttpMethod.POST`）——不像 `adapter`
+那样接受字符串；传 `"POST"` 这样的字符串会在发送时抛出 `ValidationError`。
+完整参数表见[API 参考](API-Reference#request--完整参数)。
 
 ## 读响应
 
@@ -370,14 +371,21 @@ for chunk in iter_resumable(d, url):
 一次 RPC 发多个任务，**按完成顺序**返回——快的先回，不用等最慢那个：
 
 ```python
+import uuid_utils as uuid
 from ipclick import Downloader, DownloadTask
 
-tasks = [DownloadTask(url=f"https://example.com/p/{i}") for i in range(100)]
+tasks = [DownloadTask(uuid=str(uuid.uuid7()), url=f"https://example.com/p/{i}") for i in range(100)]
 
 with Downloader() as d:
     for resp in d.batch(tasks):
-        print(resp.url, resp.status_code)
+        print(resp.request_uuid, resp.url, resp.status_code)
 ```
+
+**每个任务要自己填 `uuid`。** `DownloadTask.uuid` 默认是空字符串——真正发出去的
+uuid 只在 `to_protobuf()`（也就是发送那一刻）才生成，不会写回你手上的这个
+`DownloadTask` 对象。按完成顺序收响应、想用 `resp.request_uuid` 认出它对应哪个
+任务时，就必须像上面这样在构造 `DownloadTask` 时自己传 `uuid=`；不传的话事后
+没有任何办法拿到服务端真正用的那个 uuid。
 
 提前 `break` 出循环是安全的：那条双向流会被取消，服务端不再继续替你把余下的任务打出去
 （2.0.0 之后修的；此前留下一条半开的流，默认 `timeout=None` 即没有 deadline，
@@ -387,8 +395,8 @@ with Downloader() as d:
 
 ```python
 tasks = [
-    DownloadTask(url="https://a.example.com", adapter="curl_cffi", timeout=10),
-    DownloadTask(url="https://b.example.com", adapter="camoufox", timeout=60),
+    DownloadTask(uuid=str(uuid.uuid7()), url="https://a.example.com", adapter="curl_cffi", timeout=10),
+    DownloadTask(uuid=str(uuid.uuid7()), url="https://b.example.com", adapter="camoufox", timeout=60),
 ]
 ```
 
