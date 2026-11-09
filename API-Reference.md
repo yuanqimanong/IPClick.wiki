@@ -6,8 +6,8 @@
 from ipclick import Downloader, create_client, get_downloader, downloader
 ```
 
-`ClusterDownloader` **不在顶层导出**，要直接用它得从子模块导入
-（多数情况下用 `create_client()` 就够了，见下）：
+直接使用 `ClusterDownloader` 时需从子模块导入。通常可用 `create_client()`
+按配置创建客户端，具体说明见下文。
 
 ```python
 from ipclick.cluster.client import ClusterDownloader
@@ -25,9 +25,8 @@ Downloader(
 )
 ```
 
-**每个参数默认都是 `None`，意思是"这一项去配置里取"**，而不是"用某个硬编码值"。
-都不传就完全按[配置体系](Configuration)解析（最终默认是 `127.0.0.1:9528`）。
-用 `with` 或显式 `close()` 关闭。
+参数默认值 `None` 表示从配置中读取该项。全部省略时按配置体系解析，
+最终默认地址为 `127.0.0.1:9528`。使用 `with` 或显式 `close()` 关闭客户端。[配置体系](Configuration)
 
 `TLSSettings` 不在顶层导出里，要 `from ipclick.tls import TLSSettings`。
 多数时候不用手搓——客户端会自己从 `[SECURITY]` 配置里解析。

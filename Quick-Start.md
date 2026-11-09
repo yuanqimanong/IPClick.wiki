@@ -31,7 +31,7 @@ ipclick run -p 9528 --host 0.0.0.0
 ipclick run -c /path/to/other.toml
 ```
 
-启动日志会告诉你几件要紧的事：
+启动日志会列出监听地址、传输层和鉴权状态。
 
 ```
 IPClick server started on [::]:9528 with 100 workers
@@ -64,8 +64,7 @@ IPClick server started on [::]:9528 with 100 workers
   ⚠️ 该密码为本次启动随机生成，重启后失效。
 ```
 
-没配密码时随机生成，而不是给个 admin/admin —— 默认弱口令是这类管理界面被打穿的
-头号原因。要固定下来就写进 `.env`。
+未配置密码时使用随机密码。需要固定登录凭据时，将密码写入 `.env`。
 
 ## 3. 发第一个请求
 
@@ -185,7 +184,7 @@ d.get("https://x.com", adapter="camoufox")       # AdapterError：服务端没�
 Downloader(token="wrong").get("https://x.com")   # AuthenticationError
 ```
 
-这条分界是刻意的：把用法错误伪装成网络故障，会让人去查网络，而实际要改的是代码或部署。
+传输故障通过响应状态表达，参数、鉴权和依赖问题通过异常表达，便于分别排查网络、代码和部署。
 完整异常表见 [API 参考](API-Reference#异常)。
 
 ## 下一步

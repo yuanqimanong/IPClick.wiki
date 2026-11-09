@@ -6,8 +6,8 @@
 pip install ipclick
 ```
 
-装完是 **17 个包**，只带默认适配器 `curl_cffi`。这是刻意的：绝大多数用途只需要发 HTTP
-请求，不该为此拖进四个浏览器内核和上 G 的浏览器本体。
+最小安装提供默认适配器 `curl_cffi`，浏览器引擎通过 extras 按需安装。
+当前 Linux / CPython 3.11 组合共 **17 个包**，包含 IPClick 本身。
 
 核心依赖 10 项：`grpcio`、`grpcio-health-checking`、`protobuf`、`curl-cffi`、`click`、
 `fake-useragent`、`loguru`、`python-box`、`uuid-utils`、`typing-extensions`。
@@ -39,25 +39,22 @@ pip install "ipclick[linux]"   # curl_cffi + camoufox + patchright
 
 ### 版本区间
 
-各 extra 的版本区间写在 `pyproject.toml` 里。有一条约束值得单独知道：
+各 extra 的版本范围在 `pyproject.toml` 中声明，uv 通过 `[tool.uv].conflicts`
+为浏览器依赖分别解析版本。
 
-> **`camoufox` 钉着 `playwright<1.61`，所以 `[camoufox]` 和 `[playwright]` 真的互斥。**
-> 这一点在 `pyproject.toml` 的 `[tool.uv].conflicts` 里显式声明了出来，uv 会为两者
-> **各解一份依赖**——于是 `[playwright]` 能跟上上游（当前 `>=1.62.0`），同时
-> `[camoufox]` 仍然装得上它自己那份 `playwright<1.61`。
+> **当前 Camoufox 0.5.9 要求 `playwright<1.63`。** 锁文件为 Camoufox 使用
+> Playwright 1.62.0，为独立 `[playwright]` extra 使用 Playwright 1.64.1。
+> 独立 extra 的声明范围为 `>=1.62.0`、`<2.0.0`。
 >
-> 实际声明了**两组**互斥：`[camoufox]` × `[playwright]`，以及 `[linux]` × `[playwright]`
-> ——后者是因为 `[linux]` 本身聚合了 camoufox，所以 `ipclick[linux,playwright]` 同样解不出来。
+> 互斥组合共有**两组**，分别是 `[camoufox]` × `[playwright]` 和 `[linux]` × `[playwright]`。
+> `[linux]` 聚合了 camoufox，因此也受这一约束。
 >
-> 代价是 **`--all-extras` 用不了**（它会同时点亮互斥的 extra 而直接失败），
-> 装可选适配器时要逐个 `--extra` 列出。
->
-> 只装 `[playwright]` 不装 camoufox 的话，区间上限 `<2.0.0` 允许你拿到最新版。
+> 安装时逐项列出 `--extra`。`--all-extras` 会同时选择互斥组合，导致解析失败。
 
 ### 为什么没有 `[all]`
 
-四个浏览器内核全装是 60 多个包和上 G 的浏览器本体，而一台机器只会用其中一个。
-提供 `[all]` 只会让人不假思索地装上，然后抱怨包太大。
+浏览器引擎带有各自的依赖和本体，安装范围应由部署用途决定。
+项目提供单独的引擎 extra，以及 `[win]`、`[linux]` 两种组合。
 
 ### 各组合的实际体积
 
@@ -65,19 +62,19 @@ pip install "ipclick[linux]"   # curl_cffi + camoufox + patchright
 |---|---|
 | `pip install ipclick` | 17 |
 | `+ [niquests]` | 24 |
-| `+ [niquests,playwright]` | 约 30 |
+| `+ [niquests,playwright]` | 27 |
 | `+ [win]`（DrissionPage） | 33 |
-| `+ [linux]`（camoufox + patchright） | 约 50 |
+| `+ [linux]`（camoufox + patchright） | 55 |
 
-（数字取自仓库 `uv.lock` 的 Linux / CPython 解析，不含浏览器本体；随上游依赖会有出入，
-看量级就好。）
+以上为当前依赖范围在 Linux / CPython 3.11 下的解析结果，包含 IPClick 本身，
+浏览器本体另计。实际包数会随平台、Python 版本和上游依赖变化。
 
 `[win]` 比 `[niquests]` 重得多，容易反直觉——DrissionPage 拉进来 lxml、psutil、
 requests、tldextract、openpyxl 一长串传递依赖。
 
 ## 浏览器引擎是**两步**安装
 
-`pip install` 只装 Python 包（几 MB）。**浏览器本体要单独准备**：
+`pip install` 安装 Python 包和引擎驱动。**浏览器本体需单独准备**。
 
 ```bash
 python -m camoufox fetch        # camoufox：下载它自己那份 Firefox，约 1 GB → ~/.cache/camoufox
@@ -177,9 +174,9 @@ ipclick --version
 ipclick config-info      # 逐项显示"什么真生效了"
 ```
 
-`config-info` 会告诉你：绑定地址、鉴权与 TLS 状态、**每个机密来自哪里**
-（环境变量 / 配置文件 / 未配置）、限流设置、浏览器引擎与**浏览器本体是否就绪**、
-链路记录状态。配错了的东西在这里一眼能看出来。
+`config-info` 列出绑定地址、鉴权与 TLS 状态、**每个机密的来源**
+（环境变量 / 配置文件 / 未配置）、限流设置、浏览器引擎与**浏览器本体就绪状态**，
+以及链路记录设置。排查安装和配置问题时，先核对这份输出。
 
 > **"装没装"是探测出来的**（走 `importlib.util.find_spec`，不执行模块代码），
 > 结果缓存在进程内直到显式刷新。所以在终端里装完 / 卸完，Web 管理端点一下

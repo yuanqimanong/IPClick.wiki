@@ -1,8 +1,7 @@
 # 命令行
 
-`ipclick` 有 **11 个顶层命令**（其中 `trace` / `node` / `component` / `config` / `skill`
-各带子命令，算到底一共 19 条）。`--help` 只按字母平铺列出，下面这个三段分法是本文
-为了讲清用途加的：
+`ipclick` 提供 **11 个顶层命令**，其中 `trace` / `node` / `component` / `config` / `skill`
+包含子命令，合计 19 条。本文按部署、调用和接入三类组织，完整列表可通过 `--help` 查看。
 
 - **部署**：给人用的。装好、起起来、确认活着。`init` / `run` / `health` / `config-info`
 - **调用**：给程序（尤其是 AI）用的。全部支持 `--json`，退出码分类。
@@ -45,9 +44,9 @@
 
 ### `init` 比 `-e` 重定向多做的事
 
-`ipclick -e toml > ipclick.toml` 也能得到一份配置，但 `init` 多做四件：`.env` 用 600
-权限创建、预填一个随机的 Web 管理端密码、目标文件已存在时不闷头覆盖、把 `.env` 追加进
-`.gitignore`。
+`ipclick -e toml > ipclick.toml` 用于导出配置模板。`init` 还会生成 `.env`、
+预填随机 Web 密码、检查目标文件是否已存在，并向已有的 `.gitignore` 追加 `.env`。
+POSIX 上 `.env` 使用 600 权限，Windows 上访问权限由 NTFS ACL 决定。
 
 同一台机器起多个实例，用 `-p` 按端口命名：
 
@@ -94,8 +93,8 @@ HEALTHCHECK CMD ipclick health || exit 1
 
 ## `fetch` 的选项分四组
 
-`fetch` 不是"CLI 版的 curl"，而是"命令行形态的 IPClick 客户端"：服务端侧的
-SSRF 准入、按 host 限流、以及 `forward = "on"` 的服务端转发都照常生效。
+`fetch` 通过 IPClick 客户端提交请求，服务端的 SSRF 准入、按 host 限流，
+以及 `forward = "on"` 时的服务端转发都会生效。
 
 有一处例外值得知道：它固定用单机客户端 `Downloader`，**不读 `[GENERAL].mode`**，
 所以集群的**客户端分发**模式（`mode = "cluster"` + `forward = "off"`）它用不上——

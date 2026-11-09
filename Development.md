@@ -15,12 +15,11 @@ uv sync --all-groups \
   --extra niquests --extra camoufox --extra patchright --extra drissionpage
 ```
 
-**不能用 `--all-extras`。** `[tool.uv].conflicts` 里声明了**两组**互斥：
-`[camoufox]` × `[playwright]`（camoufox 钉着 `playwright<1.61`，而 `[playwright]` extra
-要 `>=1.62.0`），以及 `[linux]` × `[playwright]`——后者是因为 `[linux]` 本身聚合了
-camoufox，所以 `--extra linux --extra playwright` 同样会失败。`--all-extras` 会一次点亮
-所有互斥项，必定解不出来。声明成互斥的好处是 uv 会为两者各解一份依赖，`[playwright]`
-才能跟上上游版本。
+`[tool.uv].conflicts` 声明了**两组**互斥组合，分别是 `[camoufox]` × `[playwright]`
+和 `[linux]` × `[playwright]`。当前 Camoufox 0.5.9 要求 `playwright<1.63`，
+独立 `[playwright]` extra 的范围为 `>=1.62.0`、`<2.0.0`。uv 为它们分别解析依赖，
+锁定版本为 1.62.0 和 1.64.1。安装时逐项选择 `--extra`，
+`--all-extras` 或 `--extra linux --extra playwright` 会触发互斥检查并失败。
 
 pyproject 一共 7 个 extras，其中两个是按平台的聚合：`[win]` = DrissionPage，
 `[linux]` = camoufox + patchright。
@@ -188,7 +187,7 @@ src/ipclick/
 
 ## 测试
 
-**430 个测试**（其中 1 个只在 POSIX 上跑）。
+当前测试集收集 **800 个用例**，部分用例会按平台或运行条件跳过。
 
 ```bash
 uv run pytest                          # 全部
@@ -252,10 +251,10 @@ refactor(web)!: 拆分 HTTP 层与页面业务逻辑
 
 ## 发布
 
-1. 改 `pyproject.toml` 的 `version`
-2. 四条门禁全绿
-3. 合并到 `master`
-4. 打标签并推：
+1. 更新 `pyproject.toml` 的 `version`，同步 `src/ipclick/__init__.py` 中的回退版本，并刷新锁文件
+2. 通过四条门禁和 protobuf 生成物检查
+3. 提交 PR，通过完整 CI 后合并到 `master`
+4. 打标签并推送。
 
 ```bash
 git tag -a vX.Y.Z -m "vX.Y.Z"
@@ -286,9 +285,8 @@ build ──→ publish-pypi ──→ github-release
 
 ## 注释风格
 
-代码里的注释解释的是**为什么这么写**，尤其是"为什么不用那个看起来更自然的写法"。
-一个默认值的选择、一处不重试的判断、一个显式关掉的 gRPC 选项——这些不写下来，
-下一个人（包括三个月后的你）会把它改回去，然后重新踩一遍。
+注释重点说明设计理由和操作边界，例如默认值的取舍、重试条件，以及显式关闭某个
+gRPC 选项的原因。让维护者能从代码附近理解这些约束，减少重复排查。
 
 ## 下一步
 

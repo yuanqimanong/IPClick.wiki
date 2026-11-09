@@ -1,7 +1,7 @@
 # 浏览器渲染
 
-当页面内容要 JS 跑完才有时，普通 HTTP 请求拿到的只是一个空壳。浏览器适配器会真的起一个
-浏览器、加载页面、等渲染完成，然后把**渲染后的 DOM** 当作响应体返回。
+页面正文依赖 JS 生成时，可使用浏览器适配器加载页面并等待渲染，
+再将**渲染后的 DOM** 作为响应体返回。
 
 ```python
 resp = d.get("https://spa.example.com", adapter="browser")
@@ -84,11 +84,10 @@ settle = 5                     # wait_until = "networkidle" 时，load 之后额
 默认是 `networkidle` 而不是 `load`，因为 `load` 的失败方式最难发现：页面骨架有了、
 状态码 200、正文却少一块——由 JS 在 load 之后填进来的那部分被丢掉了，而没有任何报错。
 
-**networkidle 的经典风险（长连接页面永远等不到静默）已经兜住了。** 实现是两段式：
-先按 `load` 完成导航，再额外等网络空闲，预算是 `[BROWSER.timeout].settle`（默认 5 秒）
-而不是 `page_load`。等不到只打一条 warning，按 load 时的内容正常返回。所以
-WebSocket / SSE / 定时轮询的页面最坏就是多花 5 秒，不会失败也不会卡满 30 秒。
-想省掉这几秒：把 `settle` 设 0，或把 `wait_until` 改回 `load`。
+网络空闲采用两段式等待。先按 `load` 完成导航，再等待 `[BROWSER.timeout].settle`
+指定的时间（默认 5 秒，且受 `page_load` 预算限制）。等待超时会记录 warning，并返回已加载内容。
+默认配置下，WebSocket / SSE / 定时轮询页面的额外等待最多为 5 秒。
+需要缩短等待时，可把 `settle` 设为 0，或将 `wait_until` 设为 `load`。
 
 > **DrissionPage 不支持这套 `wait_until` / `networkidle` 两段式等待。** 它没有 settle 阶段，
 > 页面何时算加载完全由 DrissionPage 自身的 `tab.get()` 超时决定，`[BROWSER].wait_until` 对它

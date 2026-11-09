@@ -7,7 +7,7 @@ Python 客户端的完整用法。只想快速跑通看[快速开始](Quick-Star
 
 ## 建一个客户端
 
-三种方式，按"要不要自己管生命周期"来选。
+客户端有三种使用方式，可按连接的生命周期选择。
 
 ### 1. `with Downloader()` —— 推荐
 
@@ -31,7 +31,7 @@ with Downloader(config_path="/etc/ipclick/ipclick.toml") as d:
 
 ### 2. 进程级共享单例
 
-不想在每个函数里传客户端时用它。同一组连接参数只建一个，进程内复用：
+多个函数需要共享客户端时，可使用进程级单例。同一组连接参数对应一个可复用实例。
 
 ```python
 from ipclick import get_downloader, close_all_downloaders
@@ -167,8 +167,8 @@ t.forwarded     # 是不是被转发到别的节点
 t.queued_ms     # 在限流闸门里排了多久
 ```
 
-排查"为什么慢"先看 `queued_ms` 和 `attempts`：前者大是被自己的限流挡住了，
-后者大是目标站点在抖。
+排查耗时时先看 `queued_ms` 和 `attempts`。前者反映限流排队时间，
+后者反映尝试次数，可结合状态码和错误信息判断重试原因。
 
 ## 错误处理
 

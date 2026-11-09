@@ -1,6 +1,6 @@
 # 示例集
 
-按场景组织的可直接抄的代码。每一节都是"我要干这个"→"这样写"。
+本页按抓取、渲染、批量请求、代理和排查等场景提供代码示例，可根据实际目标和配置调整。
 
 参数的确切含义见 [SDK 用法](SDK-Usage) 与 [API 参考](API-Reference)。
 所有例子都假设**服务端已经在跑**（`ipclick run`）。
@@ -302,8 +302,8 @@ ipclick fetch https://example.com/big.zip -o big.zip
 ipclick health && echo "服务正常"
 ```
 
-`--json` 时 stdout 上**有且只有一个 JSON 文档**，日志走 stderr，
-所以管给 `jq` 永远安全。退出码含义见[命令行](CLI#--json-契约与退出码)。
+启用 `--json` 后，stdout **仅输出一个 JSON 文档**，日志写入 stderr，
+可通过 `jq` 处理结果。退出码含义见[命令行](CLI#--json-契约与退出码)。
 
 ## 一个能用的爬取骨架
 
